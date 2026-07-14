@@ -1,0 +1,172 @@
+# Dev stack: the three backend processes + Postgres, Redis, MinIO, SearXNG.
+#
+# One image, three entrypoints. `api` and `worker` share the lean `runtime`
+# target; `media-worker` uses the `media` target, which adds ffmpeg + fpcalc and
+# the heavy ML deps. The isolation is by QUEUE, not by service: a 20-minute
+# Whisper run must never be able to block an interactive analysis.
+#
+# Everything is driven by .env via ${VAR:-default} interpolation.
+# Infra only:  docker compose up -d postgres redis minio
+
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    # Run as the HOST user so anything written to a bind mount is owned by you,
+    # not the image's `app` user. Override in .env if `id -u` differs.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["api"]
+    ports:
+      - "${API_PORT:-8000}:${PORT:-8000}"
+    env_file:
+      - .env
+    environment:
+      # Inside the compose network these are reached by service name, not localhost.
+      DATABASE_URL: "${DATABASE_URL_INTERNAL:-postgresql+psycopg://cdf:local_dev_password@postgres:5432/cdf}"
+      REDIS_URL: "${REDIS_URL_INTERNAL:-redis://redis:6379/0}"
+      OBJECT_STORAGE_ENDPOINT: "${OBJECT_STORAGE_ENDPOINT_INTERNAL:-http://minio:9000}"
+      SEARXNG_URL: "${SEARXNG_URL_INTERNAL:-http://searxng:8080}"
+      RELOAD: "${RELOAD:-false}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:${PORT:-8000}/api/health', timeout=3).status==200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Process 2 — the default queue. I/O-bound: YouTube metadata, search,
+  # hydration, scoring. Same image as `api`, different entrypoint.
+  worker:
+    build:
+      context: .
+      target: runtime
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["arq", "app.workers.main.WorkerSettings"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "${DATABASE_URL_INTERNAL:-postgresql+psycopg://cdf:local_dev_password@postgres:5432/cdf}"
+      REDIS_URL: "${REDIS_URL_INTERNAL:-redis://redis:6379/0}"
+      OBJECT_STORAGE_ENDPOINT: "${OBJECT_STORAGE_ENDPOINT_INTERNAL:-http://minio:9000}"
+      SEARXNG_URL: "${SEARXNG_URL_INTERNAL:-http://searxng:8080}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    profiles: ["workers"]
+
+  # Process 3 — the `media` queue ONLY, at concurrency 1. CPU-hungry and slow.
+  # Behind a profile so a plain `docker compose up` does not build a
+  # multi-gigabyte image nobody asked for.
+  media-worker:
+    build:
+      context: .
+      target: media
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["arq", "app.workers.media.WorkerSettings"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "${DATABASE_URL_INTERNAL:-postgresql+psycopg://cdf:local_dev_password@postgres:5432/cdf}"
+      REDIS_URL: "${REDIS_URL_INTERNAL:-redis://redis:6379/0}"
+      OBJECT_STORAGE_ENDPOINT: "${OBJECT_STORAGE_ENDPOINT_INTERNAL:-http://minio:9000}"
+      MEDIA_WORKER_CONCURRENCY: "${MEDIA_WORKER_CONCURRENCY:-1}"
+    volumes:
+      # Model weights (MiniLM / PP-OCRv4 / faster-whisper) download on first use.
+      # Persist them or every restart re-downloads hundreds of megabytes.
+      - model_cache:/home/app/.cache
+      # FFmpeg scratch. Contents are deleted after every job, on success AND on
+      # failure — this volume just keeps that churn off the image layer.
+      - media_scratch:/tmp/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    profiles: ["media"]
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-cdf}"
+      POSTGRES_USER: "${POSTGRES_USER:-cdf}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-local_dev_password}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-cdf} -d ${POSTGRES_DB:-cdf}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # Object storage for thumbnails, keyframes, WAVs, and processed media assets.
+  minio:
+    image: "${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${OBJECT_STORAGE_ACCESS_KEY:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${OBJECT_STORAGE_SECRET_KEY:-minioadmin}"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # The search workhorse. Serper's 2,500 credits are a ONE-TIME grant — about
+  # 138 jobs, forever — so SearXNG has to carry the bulk of the volume.
+  # Upstream engines CAPTCHA datacenter IPs, so where this is hosted in
+  # production matters a great deal.
+  searxng:
+    image: "${SEARXNG_IMAGE:-searxng/searxng:latest}"
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
+    environment:
+      BASE_URL: "http://localhost:${SEARXNG_PORT:-8888}/"
+    volumes:
+      # JSON output is OFF by default and the SERP backend needs it. Set
+      # `search.formats: [html, json]` in ./searxng/settings.yml.
+      - "${SEARXNG_CONFIG_PATH:-./searxng}:/etc/searxng:rw"
+    profiles: ["search"]
+
+volumes:
+  postgres_data:
+  minio_data:
+  model_cache:
+  media_scratch:

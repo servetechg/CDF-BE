@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual env (uv-managed)
+.venv/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Test / type / lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Generated at runtime; never committed
+logs/
+reports/
+media_scratch/
+
+# SearXNG local config is generated on first run
+searxng/
+
+# NOTE: uv.lock IS committed (reproducible installs).

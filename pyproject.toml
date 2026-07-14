@@ -1,0 +1,117 @@
+[project]
+name = "cdf-backend"
+version = "0.1.0"
+description = "Takes a YouTube URL, finds where that video lives on Facebook, Instagram, and TikTok, scores how sure it is, and drafts the outreach."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "Proprietary" }
+authors = [{ name = "Serve Tech Global" }]
+
+# Base dependencies = what the `api` and `worker` processes need, and nothing
+# more. Deliberately NO torch, no Whisper, no OCR: those belong to the media
+# queue alone, and pulling them in here would add gigabytes to two images that
+# never import them. See [project.optional-dependencies].
+dependencies = [
+    # Web / API — process 1
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.6",
+    # Queue — processes 2 and 3. arq, not rq or Celery: async-native and
+    # Redis-only, so it shares the FastAPI event loop and the same httpx
+    # connection pools. The work here is I/O-bound HTTP fan-out.
+    "arq>=0.26",
+    "redis>=5.2",
+    # Persistence
+    "sqlalchemy[asyncio]>=2.0.36",
+    "alembic>=1.14",
+    "psycopg[binary]>=3.2",
+    "greenlet>=3.1",          # required by SQLAlchemy's asyncio bridge
+    # HTTP / resilience — every outbound call goes through these
+    "httpx>=0.28",
+    "tenacity>=9.0",
+    # Object storage (MinIO / S3)
+    "boto3>=1.35",
+    # Thumbnail perceptual hashing — the cheap visual signal
+    "pillow>=11.0",
+    "imagehash>=4.3",
+    # Text/identity signals that need no neural model: TF-IDF shingles, and
+    # handle distance via Jaro-Winkler / Levenshtein / Double Metaphone
+    "scikit-learn>=1.6",
+    "rapidfuzz>=3.10",
+    "metaphone>=0.6",
+    # HTML hydration
+    "selectolax>=0.3.27",
+    # Outreach drafts — deterministic templates, never an LLM
+    "jinja2>=3.1",
+    # Logging
+    "structlog>=24.4",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# MiniLM embeddings for text/transcript similarity. Pulls torch, so it stays
+# opt-in even though the default worker will eventually want it.
+ml = [
+    "sentence-transformers>=3.3",
+]
+
+# The `media` queue ONLY (process 3). Never installed into the api image.
+# Needs the ffmpeg + fpcalc system binaries — see the `media` Dockerfile stage.
+media = [
+    "faster-whisper>=1.1",
+    "paddleocr>=2.9",
+    "paddlepaddle>=2.6",
+    "videohash>=3.0",
+    "pyacoustid>=1.3",       # Chromaprint bindings; the fpcalc binary does the work
+    "av>=13.1",              # ffmpeg bindings for probing/decoding
+]
+
+[project.scripts]
+# `uv run api` — the process-1 entrypoint, and the image CMD. The two workers
+# are launched by arq, which takes a WorkerSettings path (see the Dockerfile).
+api = "app.main:run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "respx>=0.21",           # record/replay for the per-platform adapter contract tests
+    "testcontainers[postgres,redis]>=4.9",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+# ----------------------------------------------------------------------------
+# Tooling
+# ----------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = ["B008"]  # FastAPI uses function calls (Depends/Header) in defaults
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+files = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q --cov=app --cov-report=term-missing"
