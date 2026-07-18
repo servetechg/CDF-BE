@@ -1,8 +1,11 @@
 """Build the per-platform search query battery. See §5.2.
 
 Ranked most-precise-first; we stop as soon as we have good candidates because
-search calls cost money and we have very few of them (§5.3). Never `#fyp` /
-`#viral` — hashtags are ranked by IDF and only the rare ones are used.
+search calls cost money and we have very few of them (§5.3). "Never `#fyp` /
+`#viral`" is an upstream guarantee: `compute_source_signals` (§4.5, still a
+stub) is responsible for IDF-ranking hashtags so only rare ones ever land in
+`SourceSignals.rare_hashtags` in the first place. This module has no hashtag-
+frequency knowledge and just builds queries from whatever terms it's given.
 """
 
 from __future__ import annotations
@@ -34,4 +37,15 @@ def build_query_battery(sig: SourceSignals) -> dict[str, list[str]]:
 
 
 def _dork(ranked_terms: list[str], domains: list[str], cap: int) -> list[str]:
-    raise NotImplementedError
+    domain_clause = " OR ".join(f"site:{d}" for d in domains)
+    queries: list[str] = []
+    seen: set[str] = set()
+    for term in ranked_terms:
+        term = term.strip()
+        if not term or term in seen:
+            continue
+        seen.add(term)
+        queries.append(f"({domain_clause}) {term}")
+        if len(queries) >= cap:
+            break
+    return queries

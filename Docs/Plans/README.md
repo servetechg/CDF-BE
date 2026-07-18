@@ -15,6 +15,8 @@ steps, and how to verify it. The authoritative system design lives in
 |---|------|------|--------|
 | 00 | Build roadmap (phases 0–6) | [00-build-roadmap.md](00-build-roadmap.md) | 🟡 In progress |
 | 01 | Scraping module on Crawlee | [01-scraping-crawlee.md](01-scraping-crawlee.md) | 🟢 Done |
+| 02 | TikTok URL hydration (first runnable feature) | [02-tiktok-hydration.md](02-tiktok-hydration.md) | 🟢 Done |
+| 03 | Search-to-hydration pipeline (YouTube → TikTok candidates) | [03-search-and-hydrate-pipeline.md](03-search-and-hydrate-pipeline.md) | 🟢 Done |
 
 Legend: 🔵 Planned · 🟡 In progress · 🟢 Done · ⏸️ Paused
 

@@ -19,6 +19,8 @@ built, and what it doesn't do yet.
 |---|---------|------|-----------|
 | 01 | Backend scaffold — the full project skeleton | [01-backend-scaffold.md](01-backend-scaffold.md) | 2026-07-18 |
 | 02 | Scraping foundation (Crawlee) | [02-scraping-foundation.md](02-scraping-foundation.md) | 2026-07-18 |
+| 03 | TikTok URL hydration | [03-tiktok-hydration.md](03-tiktok-hydration.md) | 2026-07-18 |
+| 04 | Search-to-hydration pipeline (YouTube → TikTok candidates) | [04-search-and-hydrate-pipeline.md](04-search-and-hydrate-pipeline.md) | 2026-07-18 |
 
 ## When to add an entry
 
