@@ -35,3 +35,5 @@ media_scratch/
 searxng/
 
 # NOTE: uv.lock IS committed (reproducible installs).
+
+Docs/Resources/

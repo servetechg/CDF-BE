@@ -11,11 +11,21 @@ import os
 
 from fastapi import FastAPI
 
+from app.routers import analyses, candidates, drafts, health, leads, media, providers
+
 app = FastAPI(title="Creator Distribution Finder API", version="0.1.0")
+
+app.include_router(health.router)
+app.include_router(analyses.router)
+app.include_router(candidates.router)
+app.include_router(leads.router)
+app.include_router(drafts.router)
+app.include_router(media.router)
+app.include_router(providers.router)
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
+def health_check() -> dict[str, str]:
     """Liveness. Readiness (`/api/ready`) also checks Postgres and Redis."""
     return {"status": "ok"}
 

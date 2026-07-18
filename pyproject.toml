@@ -67,6 +67,16 @@ media = [
     "av>=13.1",              # ffmpeg bindings for probing/decoding
 ]
 
+# Grey-tier page scraping (Docs/Plans/01-scraping-crawlee.md). Used by the
+# `worker` process. `parsel` -> HTTP+selector crawling; `curl-impersonate` ->
+# TLS/JA3 Chrome-impersonating HTTP client (the default, MEDIUM-risk engine);
+# `playwright` -> real-browser crawling + fingerprinting (the HIGH-risk engine,
+# flag-gated OFF by default via ENABLE_BROWSER_SCRAPING). Browser binaries are
+# heavy, so this stays out of base deps and out of the lean `api` image.
+scraping = [
+    "crawlee[parsel,curl-impersonate,playwright]>=1.8,<2",
+]
+
 [project.scripts]
 # `uv run api` — the process-1 entrypoint, and the image CMD. The two workers
 # are launched by arq, which takes a WorkerSettings path (see the Dockerfile).
@@ -96,11 +106,17 @@ packages = ["app"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["app", "tests"]
+src = ["app", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
 ignore = ["B008"]  # FastAPI uses function calls (Depends/Header) in defaults
+
+[tool.ruff.lint.per-file-ignores]
+# arq's WorkerSettings is a plain class-attribute config object by convention
+# (see arq's own docs) — not a dataclass, nothing here is ever mutated.
+"app/workers/main.py" = ["RUF012"]
+"app/workers/media.py" = ["RUF012"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -114,4 +130,7 @@ files = ["app"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-q --cov=app --cov-report=term-missing"
+addopts = "-q --cov=app --cov-report=term-missing -m 'not network'"
+markers = [
+    "network: hits the real network (crawlee smoke tests) — deselected by default, run with -m network",
+]
