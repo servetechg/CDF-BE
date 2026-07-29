@@ -99,6 +99,28 @@ def _merge(
     )
 
 
+def _is_complete(obs: RawObservation | None) -> bool:
+    """True when yt-dlp alone already answered everything the lower rungs
+    would have added, so they can be skipped entirely (Docs/Plans/09).
+
+    Before Plan 09 widened yt-dlp's payload, the scraper was the ONLY source
+    of comment/share counts, so it was always worth running. Now yt-dlp
+    carries them, and the scraper's marginal value on a complete observation
+    is close to zero — while its cost is enormous at scale: a blocked HTTP
+    scrape falls through to a headless BROWSER per candidate. Found live on a
+    305-candidate run, where that fallback dominated the entire hydrate stage.
+    """
+    if obs is None:
+        return False
+    payload = obs.payload or {}
+    return bool(
+        obs.title
+        and obs.handle
+        and obs.duration_seconds is not None
+        and payload.get("view_count") is not None
+    )
+
+
 async def hydrate(url: str) -> RawObservation:
     log.info("hydrate.start", url=url, platform="tiktok")
 
@@ -111,8 +133,15 @@ async def hydrate(url: str) -> RawObservation:
     except YtdlpError as exc:
         log.warning("hydrate.ytdlp.miss", url=url, error=str(exc))
 
+    # oEmbed is cheap (one keyless GET) and is the only source of the `♬ sound`
+    # name, so it always runs. The SCRAPER is the expensive one and only earns
+    # its cost when yt-dlp left real gaps.
     oembed = await tiktok_oembed(url)
-    scraped = await fetch_and_parse(url, "tiktok")
+    if _is_complete(ytdlp_obs):
+        scraped = None
+        log.info("hydrate.scraper.skipped", url=url, reason="ytdlp observation complete")
+    else:
+        scraped = await fetch_and_parse(url, "tiktok")
 
     trace = {
         "ytdlp": "ok" if ytdlp_obs else "miss",

@@ -94,8 +94,21 @@ class Settings(BaseSettings):
     # Free-tier Google AI Studio key. Query generation ONLY — never in the
     # scoring path (owner decision: matching stays deterministic).
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash-lite"
-    gemini_timeout_seconds: float = 20.0
+    # CHANGED from gemini-2.5-flash-lite: that model was retired ("no longer
+    # available to new users") and every call 404'd, silently degrading the
+    # pipeline to rule-based queries. `generate_json` now logs a distinct
+    # `llm.request.misconfigured` ERROR for 401/403/404 so a stale pin can't
+    # hide like that again.
+    #
+    # Measured on the real query-generation prompt: 3.1-flash-lite ~1.6s,
+    # 3.5-flash-lite ~17-33s (it's a *thinking* model — same 5 queries out,
+    # 10-20x the latency and it blew the old 20s timeout). Query quality is
+    # indistinguishable for this task, so the cheap fast one wins.
+    gemini_model: str = "gemini-3.1-flash-lite"
+    # 20s was too tight — one slow call silently cost the whole run its LLM
+    # queries. This is a once-per-platform, 24h-cached call inside a
+    # 30-90 minute pipeline; a generous timeout costs nothing.
+    gemini_timeout_seconds: float = 45.0
     # Kill-switch. Off, OR a missing key, OR any API failure => the rule-based
     # query builder is used instead. Gemini is never load-bearing.
     enable_llm_queries: bool = True

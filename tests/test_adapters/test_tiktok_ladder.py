@@ -54,9 +54,56 @@ def _oembed_obs() -> RawObservation:
     )
 
 
-async def test_hydrate_prefers_ytdlp_fields_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_hydrate_prefers_ytdlp_fields_and_skips_scraper_when_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A complete yt-dlp observation short-circuits the scraper entirely
+    (Docs/Plans/09). The scraper's one unique field (`video_url`) is
+    deliberately given up here: at 300+ candidates its blocked-HTTP fallback
+    spawns a headless browser per candidate, which dominated the whole
+    hydrate stage on a real run."""
+    scraper_calls = 0
+
     async def fake_ytdlp_dump(url: str) -> RawObservation:
         return _ytdlp_obs()
+
+    async def fake_oembed(url: str) -> RawObservation:
+        return _oembed_obs()
+
+    async def fake_fetch_and_parse(url: str, platform: str) -> RawObservation:
+        nonlocal scraper_calls
+        scraper_calls += 1
+        return _scraped_obs()
+
+    monkeypatch.setattr(tiktok, "ytdlp_dump", fake_ytdlp_dump)
+    monkeypatch.setattr(tiktok, "tiktok_oembed", fake_oembed)
+    monkeypatch.setattr(tiktok, "fetch_and_parse", fake_fetch_and_parse)
+
+    result = await tiktok.hydrate(URL)
+
+    assert scraper_calls == 0  # the expensive rung never ran
+    assert result.title == "a cabin in the woods"  # yt-dlp's, not oEmbed's
+    assert result.duration_seconds == 42  # only yt-dlp has this
+    assert result.payload is not None
+    assert result.payload["hydration_source"] == HydrationSource.YTDLP.value
+    assert result.payload["view_count"] == 1000  # yt-dlp field survives
+
+
+async def test_hydrate_still_runs_scraper_when_ytdlp_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The skip is conditional, not unconditional — a yt-dlp result missing
+    stats/duration still gets enriched by the scraper, and its fields survive
+    the merge."""
+    thin_ytdlp = RawObservation(
+        platform="tiktok", url=URL, title="a cabin in the woods", caption=None,
+        handle="marcusbuilds", thumbnail_url=None,
+        duration_seconds=None,  # gap -> scraper must run
+        published_at=None, payload={"uploader": "Marcus Builds"},
+    )
+
+    async def fake_ytdlp_dump(url: str) -> RawObservation:
+        return thin_ytdlp
 
     async def fake_oembed(url: str) -> RawObservation:
         return _oembed_obs()
@@ -70,12 +117,8 @@ async def test_hydrate_prefers_ytdlp_fields_when_available(monkeypatch: pytest.M
 
     result = await tiktok.hydrate(URL)
 
-    assert result.title == "a cabin in the woods"  # yt-dlp's, not oEmbed's
-    assert result.duration_seconds == 42  # only yt-dlp has this
     assert result.payload is not None
-    assert result.payload["hydration_source"] == HydrationSource.YTDLP.value
-    assert result.payload["view_count"] == 1000  # yt-dlp field survives
-    assert result.payload["video_url"] == "https://cdn/play.mp4"  # scraper field also survives
+    assert result.payload["video_url"] == "https://cdn/play.mp4"  # scraper field survives
 
 
 async def test_hydrate_falls_back_to_scraper_then_oembed_when_ytdlp_disabled(

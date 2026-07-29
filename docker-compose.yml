@@ -1,12 +1,40 @@
-# Dev stack: the three backend processes + Postgres, Redis, MinIO, SearXNG.
+# ============================================================================
+# cdf-backend dev stack.   Full guide: ./DOCKER.md
+# ============================================================================
 #
-# One image, three entrypoints. `api` and `worker` share the lean `runtime`
+#  CONTAINER      WHAT IT DOES                        DATA LIVES IN    OPEN AT
+#  ------------   ---------------------------------   --------------   ---------------
+#  postgres       the database (runs, candidates,     ./data/postgres  localhost:5433
+#                 searches, scores)
+#  minio          THE DOWNLOADED VIDEO FILES          ./data/minio     localhost:9001
+#  minio-init     creates the bucket once, exits      —                —
+#  pgadmin        web UI to browse the database       ./data/pgadmin   localhost:5050
+#  redis          background job queue (not durable)  in-memory        localhost:6379
+#  searxng        the search engine we query          ./searxng (cfg)  localhost:8888
+#  api            the FastAPI HTTP service            —                localhost:8000
+#  worker         runs analysis jobs in background    —                —
+#  media-worker   heavy ffmpeg/ML work (stubs today)  —                —
+#
+# Typical local dev (run the app itself on the host with `uv run`):
+#     docker compose up -d postgres redis minio minio-init pgadmin
+#     docker compose --profile search up -d searxng
+#
+# Read any container's logs:
+#     docker compose logs -f <name>        e.g. docker compose logs -f postgres
+# The PIPELINE's own logs are not in Docker — they're in ./logs/cdf.log
+#
+# Videos are NOT directly playable at ./data/minio (that's MinIO's internal
+# format). Use http://localhost:9001, or `mc cp` — see DOCKER.md §2.
+#
+# ./data is a BIND MOUNT, so `docker compose down -v` does NOT delete your
+# database or videos. Back up by copying ./data.
+#
+# One image, two build targets. `api` and `worker` share the lean `runtime`
 # target; `media-worker` uses the `media` target, which adds ffmpeg + fpcalc and
 # the heavy ML deps. The isolation is by QUEUE, not by service: a 20-minute
 # Whisper run must never be able to block an interactive analysis.
 #
 # Everything is driven by .env via ${VAR:-default} interpolation.
-# Infra only:  docker compose up -d postgres redis minio
 
 services:
   api:

@@ -90,6 +90,23 @@ async def generate_json(
             # falls back and the run continues normally.
             log.warning("llm.request.rate_limited", model=settings.gemini_model)
             return None
+        if resp.status_code in (401, 403, 404):
+            # MISCONFIGURATION, not a transient blip: a dead/renamed model, a
+            # revoked key, or a key without access to this model. The run still
+            # continues on the rule-based battery, but this must be LOUD —
+            # found live: `gemini-2.5-flash-lite` was retired ("no longer
+            # available to new users"), every call 404'd, and because every
+            # failure logged identically at warning level the pipeline silently
+            # ran rule-based-only for an unknown length of time. An operator
+            # scanning logs needs to see this differently from a timeout.
+            log.error(
+                "llm.request.misconfigured",
+                model=settings.gemini_model,
+                status_code=resp.status_code,
+                error=_redact(resp.text)[:300],
+                hint="model retired/renamed, or key lacks access — check GEMINI_MODEL",
+            )
+            return None
         resp.raise_for_status()
         payload = resp.json()
         text = payload["candidates"][0]["content"]["parts"][0]["text"]

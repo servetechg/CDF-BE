@@ -1,5 +1,8 @@
 # Scale Estimation — Storage, Scraping Time, and CV Similarity Compute
 
+> 📄 **Looking for the short version?** [SCALE-OVERVIEW.md](SCALE-OVERVIEW.md) is a
+> one-page, plain-language, tables-only summary. This document is the full working.
+
 This is a capacity-planning estimate, not a benchmark — no real 3-platform run has
 been executed yet (only TikTok is wired today; see
 [Docs/Plans/09](Docs/Plans/09-scale-discovery-and-persistence.md)). Every number
@@ -15,6 +18,14 @@ get a new number without re-deriving the model.
 ---
 
 ## 0. Executive summary — the one page for the decision
+
+> 🔒 **These numbers assume 1-minute videos at a fixed 60 fps, sampled at 1 fps,
+> 1,500 candidates per request.** Those are hard constraints, not averages — see the
+> assumption contract in [§1.1](#11-the-assumed-workload). Longer videos scale
+> storage and time **linearly** and comparison count **quadratically**: a 10-minute
+> average makes it 150 GB, 2.5 hours, and 540 million comparisons per request, at
+> ~$2,570/month instead of ~$445. [§1.3](#13-what-it-actually-costs-when-videos-are-longer)
+> has the full table — **check it before quoting anything below.**
 
 **What one request costs.** One YouTube URL in → 3 platforms searched → 1,500
 candidate videos discovered, downloaded, and compared.
@@ -62,23 +73,99 @@ Sections 5–7 below give the full sizing, GPU, and pricing derivations.
 
 ---
 
-## 1. Fixed assumptions (from the request)
+## 1. Fixed assumptions — the hard contract
 
-| Assumption | Value |
-|---|---|
-| Platforms scraped per YouTube video | 3 (TikTok, Instagram, Facebook) |
-| Search queries per platform | 5 |
-| Results fetched per query | 100 |
-| Candidate videos per platform | 5 × 100 = **500** |
-| Candidate videos per request (all 3 platforms) | 3 × 500 = **1,500** |
-| Assumed video length | 1 minute |
-| Assumed frame rate (for the CV section) | 60 fps → 3,600 frames/video |
+> 🔒 **Every number in this document is valid only under the assumptions in §1.1.**
+> They are not conservative averages — they are a specific, favourable scenario
+> (short videos, fixed frame rate, capped candidate count). §1.2 gives the scaling
+> laws and §1.3 gives the real cost when these assumptions are violated. **Do not
+> quote a number from §2–§8 without also stating the assumption row it depends on.**
 
-The 500-per-platform figure is not arbitrary — it already matches this repo's own
-`candidate_download_max = 500` (`app/config.py:68`), which was sized for exactly
-this scenario (5 queries × ~100 results/query, one platform). Extending to 3
-platforms means either running that same limit three times (sequentially) or
-three times in parallel (one pool per platform) — both are modeled below.
+### 1.1 The assumed workload
+
+| # | Assumption | **Value assumed** | Where it comes from | Hard or soft? |
+|---|---|---|---|---|
+| A1 | Platforms searched per YouTube video | **3** (TikTok, Instagram, Facebook) | the request; only TikTok is wired today (`discovery_platforms`, `app/config.py`) | soft — config |
+| A2 | Search queries per platform | **5** | `llm_queries_per_platform = 5` (`app/config.py`) | soft — config |
+| A3 | Results fetched per query | **100** | `serp_results_per_query = 100` (`app/config.py`) | soft — config |
+| A4 | Candidate videos per platform | **500** (5 × 100) | `candidate_download_max = 500` (`app/config.py:68`) | soft — config |
+| A5 | Candidate videos per request | **1,500** (3 × 500) | A1 × A4 | derived |
+| A6 | **Video duration** | **60 seconds, every video** | the request | ⚠️ **HARD — drives everything** |
+| A7 | **Source frame rate** | **60 fps, constant (CFR)** | the request | ⚠️ **HARD — drives all CV cost** |
+| A8 | **CV sampling rate** (Model B) | **1 frame/second → 60 frames/video** | industry practice; matches `videohash`/`tmk_pdqf` design | ⚠️ **HARD — the single biggest lever** |
+| A9 | File size per video | **10 MB** @ 1 min | derived from ~1.3 MB/s bitrate at `best[ext=mp4]` (§2.1) | ⚠️ HARD — scales with A6 |
+| A10 | Frame decode is **seek/keyframe-based**, not decode-all-then-filter | ~60 frames actually decoded | see ⚠️ warning in §1.4 | ⚠️ **HARD — silently breakable in code** |
+| A11 | Retention window | **7 days** | `media_retention_days = 7` (`app/config.py`) | soft — config |
+| A12 | Platforms do not block us | direct download succeeds | optimistic | ⚠️ HARD — see §7.3 |
+
+The 500-per-platform figure (A4) is not arbitrary — it already matches this repo's
+own `candidate_download_max = 500`, which was sized for exactly this scenario
+(5 queries × ~100 results/query, one platform). Extending to 3 platforms means
+either running that same limit three times (sequentially) or three times in
+parallel (one pool per platform) — both are modeled below.
+
+### 1.2 Scaling laws — how each cost moves when an assumption changes
+
+This is the table to reason from. **Note the quadratic term** — it is the one that
+surprises people.
+
+| If this changes… | Storage | Download time | Decode / CV compute | **Number of comparisons** |
+|---|---|---|---|---|
+| **Video duration D** (A6) | **linear** — 2× duration = 2× bytes | **linear** (transfer term) | **linear** — 2× duration = 2× sampled frames | **⚠️ QUADRATIC — 2× duration = 4× comparisons** |
+| **Source fps** (A7) | linear-ish (higher bitrate) | linear-ish | **Model A: linear. Model B: no effect** (sampling is time-based) | **Model A: quadratic. Model B: no effect** |
+| **Sampling rate** (A8) | none | none | **linear** | **⚠️ QUADRATIC** |
+| Candidates per request N (A5) | linear | linear | linear | **linear** (N pairs, not N²) |
+| Platforms P (A1) | linear | linear (or wall-time flat if parallel) | linear | linear |
+| Retention days (A11) | **linear** | none | none | none |
+
+```
+comparisons_per_request = N_candidates × (D × sample_fps)²
+                        = 1,500 × (60 × 1)²  = 5,400,000        ← the assumed case
+```
+
+**Why quadratic:** offset search compares every sampled frame of the source against
+every sampled frame of the candidate (candidates are trimmed/shifted, so you cannot
+assume frame *n* lines up with frame *n*). That is an N×M grid, and both N and M
+grow with duration. Doubling duration doubles *both* sides of the grid.
+
+### 1.3 What it actually costs when videos are longer
+
+Typical case, Model B (1 fps sampling), 1,500 candidates, 3 platforms in parallel.
+Only assumption A6 (duration) is varied; everything else held fixed.
+
+| Video duration | 1 min *(assumed)* | 3 min | 5 min | 10 min |
+|---|---|---|---|---|
+| Size per video | 10 MB | 30 MB | 50 MB | 100 MB |
+| **Storage per request** | **15 GB** | **45 GB** | **75 GB** | **150 GB** |
+| Sampled frames per request | 90,060 | 270,180 | 450,300 | 900,600 |
+| **Comparisons per request** | **5.4 M** | **48.6 M** (9×) | **135 M** (25×) | **540 M** (100×) |
+| CV compute per request (CPU) | 15 min | 46 min | 76 min | 152 min |
+| GPU time per request (1 × L4) | 2.5 min | 7.5 min | 12.5 min | 25 min |
+| **Wall-clock per request** | **~27 min** | **~55 min** | **~83 min** | **~152 min (2.5 hr)** |
+| **— at 100 requests/day —** | | | | |
+| Download volume/day | 1.5 TB | 4.5 TB | 7.5 TB | **15 TB** |
+| Sustained bandwidth (avg) | 139 Mbps | 417 Mbps | 694 Mbps | **1.39 Gbps** |
+| Uplink required | 1 GbE | 1 GbE | **1 GbE, tight** | **10 GbE** |
+| Storage working set (7 d) | 10.5 TB | 31.5 TB | 52.5 TB | **105 TB** |
+| Worker replicas needed (8 hr window) | 3 | 6 | 9 | **16** |
+| **Infra cost / month (bare metal)** | **~$445** | **~$920** | **~$1,400** | **~$2,570** |
+| **Cost per request** | $0.15 | $0.31 | $0.47 | $0.86 |
+
+**Read this as:** the "$445/month, 27 minutes" headline is a *1-minute-video*
+number. A 10-minute average multiplies wall time by 5.6×, storage by 10×,
+comparisons by 100×, and the bill by 5.8× — and pushes the network requirement from
+a commodity 1 GbE port to 10 GbE. **If the real corpus is mostly long-form video,
+re-derive from this table, not from §0.**
+
+### 1.4 Assumptions that break silently — watch these in code review
+
+| ⚠️ Risk | What happens | Guard |
+|---|---|---|
+| **Variable frame rate (VFR)** — very common on mobile-shot social video | Frame *index* no longer maps to time; naive index-based sampling drifts and comparisons misalign, quietly destroying match quality (not cost) | Sample by **timestamp** (`-vf fps=1`), never by frame index. Costs nothing extra if A10 holds. |
+| **A10 violated: decode-all-then-filter** | `ffmpeg -i in.mp4 -vf fps=1` **decodes all 3,600 frames** and throws 3,540 away. You pay Model A decode cost while believing you are on Model B — **a silent 60× cost regression**, ~15 hr/request instead of ~15 min | Use keyframe seeking (`-skip_frame nokey`) or timestamped `-ss` seeks. Social video GOPs are ~2–4s, so keyframes land close to 1 fps naturally. **Assert on frames-decoded in a test.** |
+| **Duration outliers** — one 60-min livestream rip in the candidate set | That single video costs 60× the assumed decode and is 3,600× the comparisons of a 1-min clip; it can dominate a whole request | Cap by duration at the hydrate stage (metadata already carries it) — reject or truncate candidates over ~2× the source duration. Cheap, and they are almost never true reposts anyway. |
+| **Higher resolution than assumed** — 4K sources | Decode throughput drops ~4× vs 1080p; bitrate and storage roughly triple | Downscale during decode (`-vf scale=256:-1,fps=1`) — perceptual hashes need ~64–256 px, not 4K. |
+| **A12 violated: platform blocking** | Retries and `ytdlp_timeout_seconds = 300` inflate the download phase toward the High case (§3.3) or fail outright | Proxy strategy, §7.3 — the single largest cost risk in this document. |
 
 ---
 
@@ -383,6 +470,17 @@ sampling rate, not raw compute.
 
 ## 5. Similarity module — exact comparison counts and cost
 
+> ⚠️ **Sampling-rate recommendation updated.** §4 models a flat **1 fps** because
+> that is the textbook Model B figure. **Flat 1 fps is too coarse in practice** — it
+> misses fast cuts and gives a 3-second clip only 3 samples. The operating
+> recommendation is **5 fps + every scene change + a 30-frame floor per clip**
+> (~300 frames for a 1-min video). That is 5× the 1 fps decode cost — **+$255/mo at
+> 100 req/day, which is noise** — and it removes the recall risk. What remains
+> unaffordable is decoding *every* frame at 60 fps: 12× the recommended setting for
+> essentially no extra information, since neighbouring 60 fps frames differ by ~2%.
+> Multiply the 1 fps figures below by **5** for the recommended setting, or by **60**
+> for full-frame-rate decoding. See [SCALE-OVERVIEW.md §8](SCALE-OVERVIEW.md#8-how-closely-do-we-look-at-each-video).
+
 The single most-asked question ("how many comparisons, and how long do they take?")
 has a counter-intuitive answer, so this section states it in raw counts.
 
@@ -410,7 +508,23 @@ in ~1–10 nanoseconds via a single CPU `popcount` instruction; comparisons are,
 practical purposes, free.
 
 At 100 concurrent requests, Model B does **540 million comparisons/day** — about
-5 seconds of aggregate CPU. Comparison volume never becomes a capacity problem.
+5 seconds of aggregate CPU. Comparison volume never becomes a capacity problem
+**at the assumed 1-minute duration**.
+
+⚠️ **But comparison count is quadratic in duration** (§1.2). The same 1,500
+candidates at longer durations:
+
+| Video duration | Comparisons per pair | **Comparisons per request** | vs assumed |
+|---|---|---|---|
+| **1 min** *(assumed)* | 3,600 | **5,400,000** | 1× |
+| 3 min | 32,400 | **48,600,000** | 9× |
+| 5 min | 90,000 | **135,000,000** | 25× |
+| 10 min | 360,000 | **540,000,000** | 100× |
+| 30 min | 3,240,000 | **4,860,000,000** | 900× |
+
+Even at 30 minutes this is only ~49s of comparison CPU — comparisons stay cheap.
+The reason duration still hurts is the **decode** term (linear) and the **storage
+and bandwidth** terms (linear), not this table. See §1.3.
 
 ### 5.2 Cost per signal — which ones are actually expensive
 
@@ -653,7 +767,8 @@ small change made now versus an expensive one made after the first proxy invoice
 
 | Change | Effect on monthly cost at 100 req/day |
 |---|---|
-| Model B → Model A (60 fps instead of 1 fps sampling) | **+$8,000/mo** in GPU (needs ~8.5 dedicated L4s instead of 4.2 rented hours) |
+| 1 fps → **5 fps + scene-change sampling** (the recommended setting, see note below) | **+$255/mo** — buys back the recall that flat 1 fps loses on short clips and fast cuts |
+| 1 fps → 60 fps (decode every frame) | **+$3,455/mo** in GPU + workers (~8.3 dedicated L4s running 24/7 instead of 4.2 rented hours/day) |
 | All traffic through per-GB residential proxies | **+$180,000–360,000/mo** |
 | Bare metal → AWS on-demand | +$1,255/mo |
 | Retention 7 days → 30 days | +$207/mo (storage 10.5 TB → 45 TB) |
@@ -687,7 +802,9 @@ concurrency drives wall time, daily volume drives the bill):
 
 | # | Decision | Answer this document supports |
 |---|---|---|
+| 0 | **Confirm the real average video duration** before signing off on any number here | **Everything assumes 1 minute (§1.1, A6).** If the corpus averages 5–10 min, re-derive from §1.3: cost rises 3–6×, wall time 3–5.6×, comparisons 25–100×, and the network requirement jumps to 10 GbE. **This is the first question to answer, not the last.** |
 | 1 | Frame sampling rate for video fingerprinting | **1 fps (Model B).** 60 fps is 60× the decode cost for no meaningful recall gain, and turns a $54/mo GPU line into an $8,000/mo one. |
+| 1b | Cap candidate duration at hydrate time | **Yes — reject candidates over ~2× the source duration.** One 60-min livestream rip in a candidate set costs 3,600× the comparisons of a 1-min clip and can dominate an entire request (§1.4). Duration is already in the hydrated metadata; this is a free filter. |
 | 2 | Which signals run against all 1,500 candidates | **`audio_fp`, `videohash`, `thumb_phash`, text signals.** ~1.5 CPU-hr/request total. |
 | 3 | Which signals run against a shortlist only | **Whisper transcription and any learned embedding.** Shortlist ~50; this is a 30× saving with no practical recall loss. |
 | 4 | Egress strategy | **Split per-phase.** Residential/mobile IPs for hydration only; direct or flat-rate ISP proxies for the video bytes. Never per-GB residential for 15 GB/request. |
