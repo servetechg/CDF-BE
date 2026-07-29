@@ -14,11 +14,18 @@ import asyncio
 import json
 import sys
 from dataclasses import asdict
+from uuid import uuid4
 
+from app.infra.logging import bind_run, configure_logging, get_logger
 from app.platforms.detect import UnknownPlatform, hydrate
+
+log = get_logger(__name__)
 
 
 def main() -> int:
+    configure_logging()
+    bind_run(uuid4().hex[:12])
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="social-media video URL (TikTok supported)")
     parser.add_argument(
@@ -31,6 +38,7 @@ def main() -> int:
     try:
         obs = asyncio.run(hydrate(args.url))
     except (UnknownPlatform, NotImplementedError) as exc:
+        log.error("hydrate_url.fail", url=args.url, error=str(exc))
         print(f"error: {exc}")
         return 2
 
@@ -39,6 +47,7 @@ def main() -> int:
     if args.download:
         video_url = (obs.payload or {}).get("video_url")
         if not video_url:
+            log.warning("hydrate_url.download.skipped", reason="no video_url from hydration")
             print("\n--download: no video URL was scraped (oEmbed alone can't provide it).")
             return 0
         from app.scraping import download_to_storage

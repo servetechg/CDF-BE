@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "cdf (compose)",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "cdf",
+      "Username": "cdf",
+      "SSLMode": "prefer"
+    }
+  }
+}

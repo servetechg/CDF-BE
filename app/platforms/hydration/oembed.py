@@ -16,9 +16,12 @@ from urllib.parse import urlparse
 import httpx
 
 from app.infra.http import get_client
+from app.infra.logging import get_logger
 from app.platforms.base import RawObservation
 
 TIKTOK_OEMBED_URL = "https://www.tiktok.com/oembed"
+
+log = get_logger(__name__)
 
 
 def _handle_from_author_url(author_url: str | None) -> str | None:
@@ -35,17 +38,22 @@ async def tiktok_oembed(url: str) -> RawObservation | None:
     client = get_client()
     try:
         resp = await client.get(TIKTOK_OEMBED_URL, params={"url": url})
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        log.warning("hydrate.oembed.miss", url=url, error=str(exc))
         return None
     if resp.status_code != 200:
+        log.warning("hydrate.oembed.miss", url=url, status_code=resp.status_code)
         return None
     try:
         data = resp.json()
-    except ValueError:
+    except ValueError as exc:
+        log.warning("hydrate.oembed.miss", url=url, error=f"invalid json: {exc}")
         return None
     # TikTok can return 200 with an error body; require at least a title/author.
     if not data.get("title") and not data.get("author_name"):
+        log.warning("hydrate.oembed.miss", url=url, error="empty oembed body")
         return None
+    log.info("hydrate.oembed.ok", url=url, title=data.get("title"))
     return RawObservation(
         platform="tiktok",
         url=url,

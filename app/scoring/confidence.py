@@ -3,6 +3,11 @@
 Missing signals are DROPPED, never zeroed: the denominator renormalizes over
 only the weights actually present (§7.3). `tests/test_renormalization.py` is
 the most important unit test in the service.
+
+Weights come from `weights.WEIGHT_PRESETS[SCORE_VERSION]` rather than being
+written out again here — Docs/Plans/08. They used to be duplicated in both
+files, which meant `weights.py` and this module could silently disagree about
+what a score actually meant.
 """
 
 from __future__ import annotations
@@ -11,8 +16,10 @@ from dataclasses import dataclass
 
 from app.matching.registry import Evidence
 from app.matching.temporal import duration_score, temporal_score
+from app.scoring.weights import WEIGHT_PRESETS
 
-SCORE_VERSION = "v2.0"
+SCORE_VERSION = "v3.0"
+_W = WEIGHT_PRESETS[SCORE_VERSION]
 
 
 @dataclass
@@ -29,25 +36,40 @@ def clamp01(x: float) -> float:
 def match_confidence(ev: Evidence) -> Score:
     factors: list[tuple[str, float, float]] = []
 
+    def add(name: str, normalized: float) -> None:
+        """Weights are looked up by name, so a signal that isn't in the
+        active preset simply doesn't contribute (and can't crash scoring)."""
+        weight = _W.get(name)
+        if weight:
+            factors.append((name, clamp01(normalized), weight))
+
     # heavy media signals — these dominate whenever they exist
     if ev.audio_fp_match:
-        factors.append(("audio_fp", 1.0, 0.30))
+        add("audio_fp", 1.0)
     if ev.tmk_cosine is not None:
-        factors.append(("tmk_pdqf", clamp01(ev.tmk_cosine), 0.25))
+        add("tmk_pdqf", ev.tmk_cosine)
     if ev.videohash_hamming is not None:
-        factors.append(("videohash", 1 - ev.videohash_hamming / 64, 0.15))
+        add("videohash", 1 - ev.videohash_hamming / 64)
 
-    # cheap URL-path signals — these carry the decision when media hasn't run
+    # cheap signals — these carry the decision when media hasn't run
+    if ev.sound_match is not None:
+        add("sound_match", ev.sound_match)
+    if ev.entity_overlap is not None:
+        add("entity_overlap", ev.entity_overlap)
     if ev.thumb_hamming is not None:
-        factors.append(("thumb_phash", 1 - min(ev.thumb_hamming, 32) / 32, 0.10))
+        add("thumb_phash", 1 - min(ev.thumb_hamming, 32) / 32)
     if ev.title_cosine is not None:
-        factors.append(("title_cos", ev.title_cosine, 0.08))
+        add("title_cos", ev.title_cosine)
+    if ev.description_cosine is not None:
+        add("description_cos", ev.description_cosine)
     if ev.handle_jw is not None:
-        factors.append(("handle_jw", ev.handle_jw, 0.05))
+        add("handle_jw", ev.handle_jw)
+    if ev.hashtag_jaccard is not None:
+        add("hashtag_jaccard", ev.hashtag_jaccard)
     if ev.dur_delta is not None:
-        factors.append(("duration", duration_score(ev.dur_delta), 0.04))
+        add("duration", duration_score(ev.dur_delta))
     if ev.date_delta is not None:
-        factors.append(("recency", temporal_score(ev.date_delta), 0.03))
+        add("recency", temporal_score(ev.date_delta))
 
     # divide by the weights that are ACTUALLY PRESENT
     total_w = sum(w for _, _, w in factors)

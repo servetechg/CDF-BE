@@ -17,11 +17,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.config import settings
+from app.infra.logging import get_logger
 from app.platforms.base import RawObservation
 from app.scraping import fetch
 from app.scraping.models import Engine
 
 _SCRIPT_SELECTOR = "script#__UNIVERSAL_DATA_FOR_REHYDRATION__"
+
+log = get_logger(__name__)
 
 
 def _parse_universal_data(raw: str | None) -> dict[str, Any]:
@@ -155,9 +158,14 @@ def _engines_to_try() -> list[Engine]:
 async def fetch_and_parse(url: str, platform: str) -> RawObservation | None:
     if platform != "tiktok":
         return None  # only TikTok this pass
-    for engine in _engines_to_try():
+    engines = _engines_to_try()
+    for engine in engines:
         extractor = _extract_http if engine == "http" else _extract_browser
         result = await fetch(url, extractor, engine=engine)
         if result.ok and result.data:
+            log.info("hydrate.scraper.ok", url=url, engine=engine)
             return _to_observation(url, result.data, engine)
+        log.warning("hydrate.scraper.blocked", url=url, engine=engine, error=result.error)
+    if not engines:
+        log.info("hydrate.scraper.skipped", url=url, reason="no engines enabled")
     return None

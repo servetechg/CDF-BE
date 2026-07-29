@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.discovery.query_builder import PLATFORM_DOMAINS, _dork, build_query_battery
+from app.discovery.query_builder import PLATFORM_DOMAINS, BuiltQuery, _dork, build_query_battery
 from app.discovery.source_signals import SourceSignals
 
 
@@ -20,14 +20,31 @@ def test_battery_uses_whatever_rare_hashtags_it_is_given() -> None:
     that's this layer working correctly, not a bug."""
     sig = SourceSignals(rare_hashtags=["hokkaidosnowfestival2026"])
     battery = build_query_battery(sig)
-    assert any("hokkaidosnowfestival2026" in q for q in battery["tiktok"])
+    assert any("hokkaidosnowfestival2026" in q.text for q in battery["tiktok"])
+
+
+def test_battery_queries_carry_rank_and_source() -> None:
+    """Each BuiltQuery must carry enough context to be persisted durably
+    (repo.create_search) — not just the query text."""
+    sig = SourceSignals(title_clean="a cabin in the woods", channel_name="Marcus Builds")
+    battery = build_query_battery(sig)
+    top = battery["tiktok"][0]
+    assert isinstance(top, BuiltQuery)
+    assert top.rank == 1
+    assert top.source == "title+channel"
+    assert "cabin in the woods" in top.text
 
 
 def test_dork_skips_empty_terms_and_caps() -> None:
-    out = _dork(["", "  ", "real term", "another"], ["tiktok.com"], cap=1)
-    assert out == ["(site:tiktok.com) real term"]
+    terms = [("", "a"), ("  ", "b"), ('""', "c"), ("real term", "d"), ("another", "e")]
+    out = _dork(terms, ["tiktok.com"], cap=1, platform="tiktok")
+    assert out == [BuiltQuery(text="(site:tiktok.com) real term", rank=4, source="d")]
 
 
 def test_dork_deduplicates_terms() -> None:
-    out = _dork(["same", "same", "different"], ["tiktok.com"], cap=10)
-    assert out == ["(site:tiktok.com) same", "(site:tiktok.com) different"]
+    terms = [("same", "a"), ("same", "b"), ("different", "c")]
+    out = _dork(terms, ["tiktok.com"], cap=10, platform="tiktok")
+    assert out == [
+        BuiltQuery(text="(site:tiktok.com) same", rank=1, source="a"),
+        BuiltQuery(text="(site:tiktok.com) different", rank=3, source="c"),
+    ]

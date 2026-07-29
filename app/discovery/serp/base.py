@@ -11,6 +11,9 @@ class SerpResult:
     url: str
     title: str | None = None
     snippet: str | None = None
+    page: int | None = None  # which SearXNG page it came from (Docs/Plans/09)
+    rank: int | None = None  # 1-based position across the whole paginated set
+    engine: str | None = None  # SearXNG's originating engine, for yield analysis
 
 
 class QuotaError(Exception):
