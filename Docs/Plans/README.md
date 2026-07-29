@@ -15,6 +15,14 @@ steps, and how to verify it. The authoritative system design lives in
 |---|------|------|--------|
 | 00 | Build roadmap (phases 0–6) | [00-build-roadmap.md](00-build-roadmap.md) | 🟡 In progress |
 | 01 | Scraping module on Crawlee | [01-scraping-crawlee.md](01-scraping-crawlee.md) | 🟢 Done |
+| 02 | TikTok URL hydration (first runnable feature) | [02-tiktok-hydration.md](02-tiktok-hydration.md) | 🟢 Done |
+| 03 | Search-to-hydration pipeline (YouTube → TikTok candidates) | [03-search-and-hydrate-pipeline.md](03-search-and-hydrate-pipeline.md) | 🟢 Done |
+| 04 | yt-dlp video download (fixes the CDN "Access Denied" blocker) | [04-ytdlp-download.md](04-ytdlp-download.md) | 🟢 Done |
+| 05 | Observability & structured logging (end-to-end step tracking) | [05-observability-logging.md](05-observability-logging.md) | 🟢 Done |
+| 06 | TikTok candidate hydration, ranking & download (yt-dlp-primary ladder) | [06-tiktok-download-and-ranking.md](06-tiktok-download-and-ranking.md) | 🟢 Done |
+| 07 | Postgres persistence + download-all + scoring wiring (foundational data pipeline) | [07-db-persistence-and-scoring.md](07-db-persistence-and-scoring.md) | 🟢 Done |
+| 08 | Gemini-generated search queries + enhanced matching | [08-gemini-queries-and-matching.md](08-gemini-queries-and-matching.md) | 🟢 Done |
+| 09 | Scale discovery to 5×100, download+persist everything, durable Docker data | [09-scale-discovery-and-persistence.md](09-scale-discovery-and-persistence.md) | 🟢 Done |
 
 Legend: 🔵 Planned · 🟡 In progress · 🟢 Done · ⏸️ Paused
 

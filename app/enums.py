@@ -99,10 +99,27 @@ class SerpBackend(StrEnum):
     SEARXNG = "searxng"
 
 
+class PipelineState(StrEnum):
+    """Which stage a `candidate_videos` row has reached (Docs/Plans/09). The
+    resume primitive: `candidates_in_state(run_id, DISCOVERED)` is exactly
+    "what still owes hydration", independent of any in-memory list."""
+
+    DISCOVERED = "discovered"
+    HYDRATED = "hydrated"
+    HYDRATE_FAILED = "hydrate_failed"
+    DOWNLOADED = "downloaded"
+    DOWNLOAD_FAILED = "download_failed"
+    SCORED = "scored"
+    SCORE_FAILED = "score_failed"
+
+
 class EvidenceKind(StrEnum):
     TITLE_COS = "title_cos"
+    DESCRIPTION_COS = "description_cos"
     HANDLE_JW = "handle_jw"
     HASHTAG_JACCARD = "hashtag_jaccard"
+    SOUND_MATCH = "sound_match"
+    ENTITY_OVERLAP = "entity_overlap"
     DURATION = "duration"
     RECENCY = "recency"
     THUMB_PHASH = "thumb_phash"

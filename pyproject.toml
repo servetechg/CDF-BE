@@ -75,6 +75,10 @@ media = [
 # heavy, so this stays out of base deps and out of the lean `api` image.
 scraping = [
     "crawlee[parsel,curl-impersonate,playwright]>=1.8,<2",
+    # yt-dlp: real video download from TikTok/IG/FB. Unlicense (public domain).
+    # Kept current via the self-heal job (Docs/Plans/04-ytdlp-download.md),
+    # which pulls the latest nightly (recommended by yt-dlp for these sites).
+    "yt-dlp[default]>=2025.1",
 ]
 
 [project.scripts]
@@ -130,7 +134,8 @@ files = ["app"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-q --cov=app --cov-report=term-missing -m 'not network'"
+addopts = "-q --cov=app --cov-report=term-missing -m 'not network and not integration'"
 markers = [
     "network: hits the real network (crawlee smoke tests) — deselected by default, run with -m network",
+    "integration: hits a real database (Postgres) — deselected by default, run with -m integration",
 ]

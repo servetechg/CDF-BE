@@ -34,9 +34,12 @@ from crawlee.storage_clients import MemoryStorageClient
 from crawlee.storages import RequestQueue
 
 from app.config import settings
+from app.infra.logging import get_logger
 from app.scraping.engine import build_browser_crawler, build_http_crawler
 from app.scraping.errors import ScrapeFailed
 from app.scraping.models import Engine, Extractor, ScrapeResult
+
+log = get_logger(__name__)
 
 
 async def _open_scoped_queue() -> RequestQueue:
@@ -68,6 +71,7 @@ def _describe_error(exc: Exception) -> str:
 async def fetch(url: str, extractor: Extractor, *, engine: Engine | None = None) -> ScrapeResult:
     """Scrape a single URL. Never raises — failures come back as `ok=False`."""
     resolved_engine = engine or cast(Engine, settings.scraping_default_engine)
+    log.info("scrape.fetch.start", url=url, engine=resolved_engine)
     holder: dict[str, Any] = {}
     error: str | None = None
 
@@ -86,11 +90,17 @@ async def fetch(url: str, extractor: Extractor, *, engine: Engine | None = None)
 
         await crawler.run([url])
     except Exception as exc:
-        return ScrapeResult(url=url, ok=False, engine=resolved_engine, error=_describe_error(exc))
+        message = _describe_error(exc)
+        log.error("scrape.fetch.fail", url=url, engine=resolved_engine, error=message)
+        return ScrapeResult(url=url, ok=False, engine=resolved_engine, error=message)
     finally:
         await queue.drop()
 
     ok = bool(holder) and error is None
+    if ok:
+        log.info("scrape.fetch.ok", url=url, engine=resolved_engine)
+    else:
+        log.warning("scrape.fetch.fail", url=url, engine=resolved_engine, error=error)
     return ScrapeResult(url=url, ok=ok, engine=resolved_engine, data=holder, error=error)
 
 
@@ -101,6 +111,7 @@ async def fetch_many(
     budget). Order of the returned list matches `urls`, regardless of the
     order pages actually finished in."""
     resolved_engine = engine or cast(Engine, settings.scraping_default_engine)
+    log.info("scrape.fetch_many.start", url_count=len(urls), engine=resolved_engine)
     results: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
 
@@ -120,12 +131,21 @@ async def fetch_many(
         await crawler.run(requests)
     except Exception as exc:
         message = _describe_error(exc)
+        log.error(
+            "scrape.fetch_many.fail", url_count=len(urls), engine=resolved_engine, error=message
+        )
         return [
             ScrapeResult(url=url, ok=False, engine=resolved_engine, error=message) for url in urls
         ]
     finally:
         await queue.drop()
 
+    log.info(
+        "scrape.fetch_many.ok",
+        url_count=len(urls),
+        engine=resolved_engine,
+        ok_count=len(results),
+    )
     return [
         ScrapeResult(
             url=url,

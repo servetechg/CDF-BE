@@ -15,7 +15,9 @@ import argparse
 import asyncio
 import sys
 from typing import Any
+from uuid import uuid4
 
+from app.infra.logging import bind_run, configure_logging
 from app.scraping import Engine, ScrapeResult, fetch
 
 
@@ -35,6 +37,9 @@ async def _run(url: str, engine: Engine) -> ScrapeResult:
 
 
 def main() -> int:
+    configure_logging()
+    bind_run(uuid4().hex[:12])
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="URL to scrape")
     parser.add_argument(

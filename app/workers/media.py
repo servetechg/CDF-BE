@@ -10,13 +10,18 @@ from __future__ import annotations
 from arq.connections import RedisSettings
 
 from app.config import settings
+from app.infra.logging import configure_logging, get_logger
 from app.workers.tasks.analyze_media import analyze_media
 from app.workers.tasks.purge_media import purge_expired_media
+
+log = get_logger(__name__)
 
 
 async def on_startup(ctx: dict) -> None:
     """Whisper is loaded lazily on first job, not here — a cold worker with no
     jobs queued should not pay the model-load cost."""
+    configure_logging()
+    log.info("worker.startup", queue="media")
 
 
 async def on_shutdown(ctx: dict) -> None:

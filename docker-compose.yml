@@ -1,12 +1,40 @@
-# Dev stack: the three backend processes + Postgres, Redis, MinIO, SearXNG.
+# ============================================================================
+# cdf-backend dev stack.   Full guide: ./DOCKER.md
+# ============================================================================
 #
-# One image, three entrypoints. `api` and `worker` share the lean `runtime`
+#  CONTAINER      WHAT IT DOES                        DATA LIVES IN    OPEN AT
+#  ------------   ---------------------------------   --------------   ---------------
+#  postgres       the database (runs, candidates,     ./data/postgres  localhost:5433
+#                 searches, scores)
+#  minio          THE DOWNLOADED VIDEO FILES          ./data/minio     localhost:9001
+#  minio-init     creates the bucket once, exits      —                —
+#  pgadmin        web UI to browse the database       ./data/pgadmin   localhost:5050
+#  redis          background job queue (not durable)  in-memory        localhost:6379
+#  searxng        the search engine we query          ./searxng (cfg)  localhost:8888
+#  api            the FastAPI HTTP service            —                localhost:8000
+#  worker         runs analysis jobs in background    —                —
+#  media-worker   heavy ffmpeg/ML work (stubs today)  —                —
+#
+# Typical local dev (run the app itself on the host with `uv run`):
+#     docker compose up -d postgres redis minio minio-init pgadmin
+#     docker compose --profile search up -d searxng
+#
+# Read any container's logs:
+#     docker compose logs -f <name>        e.g. docker compose logs -f postgres
+# The PIPELINE's own logs are not in Docker — they're in ./logs/cdf.log
+#
+# Videos are NOT directly playable at ./data/minio (that's MinIO's internal
+# format). Use http://localhost:9001, or `mc cp` — see DOCKER.md §2.
+#
+# ./data is a BIND MOUNT, so `docker compose down -v` does NOT delete your
+# database or videos. Back up by copying ./data.
+#
+# One image, two build targets. `api` and `worker` share the lean `runtime`
 # target; `media-worker` uses the `media` target, which adds ffmpeg + fpcalc and
 # the heavy ML deps. The isolation is by QUEUE, not by service: a 20-minute
 # Whisper run must never be able to block an interactive analysis.
 #
 # Everything is driven by .env via ${VAR:-default} interpolation.
-# Infra only:  docker compose up -d postgres redis minio
 
 services:
   api:
@@ -61,6 +89,13 @@ services:
       REDIS_URL: "${REDIS_URL_INTERNAL:-redis://redis:6379/0}"
       OBJECT_STORAGE_ENDPOINT: "${OBJECT_STORAGE_ENDPOINT_INTERNAL:-http://minio:9000}"
       SEARXNG_URL: "${SEARXNG_URL_INTERNAL:-http://searxng:8080}"
+      # Docs/Plans/09: yt-dlp downloads land in `tempfile.mkdtemp()`, which
+      # defaults to the container's writable layer. A ~500-video run writing
+      # there instead of a volume bloats the container filesystem for no
+      # reason — point TMPDIR at the scratch volume below.
+      TMPDIR: /tmp/scratch
+    volumes:
+      - worker_scratch:/tmp/scratch
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,6 +119,7 @@ services:
       REDIS_URL: "${REDIS_URL_INTERNAL:-redis://redis:6379/0}"
       OBJECT_STORAGE_ENDPOINT: "${OBJECT_STORAGE_ENDPOINT_INTERNAL:-http://minio:9000}"
       MEDIA_WORKER_CONCURRENCY: "${MEDIA_WORKER_CONCURRENCY:-1}"
+      TMPDIR: /tmp/media
     volumes:
       # Model weights (MiniLM / PP-OCRv4 / faster-whisper) download on first use.
       # Persist them or every restart re-downloads hundreds of megabytes.
@@ -107,7 +143,11 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Bind mount, not a named volume (Docs/Plans/09): `docker compose down -v`
+      # or a volume prune must never be able to delete the database. Backup =
+      # copy this directory. Postgres's entrypoint chowns it to uid 70 on
+      # first boot — reading it from the host needs sudo, that's normal.
+      - "${DATA_DIR:-./data}/postgres:/var/lib/postgresql/data"
     healthcheck:
       test:
         [
@@ -141,13 +181,62 @@ services:
       - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
       - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
-      - minio_data:/data
+      # Bind mount, not a named volume (Docs/Plans/09) — this is where every
+      # downloaded candidate video actually lives. See the postgres comment
+      # above; the same "must survive `down -v`" reasoning applies here.
+      - "${DATA_DIR:-./data}/minio:/data"
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  # Creates the app's bucket on first boot. Nothing in the application code
+  # ever calls create_bucket, so without this the first upload of a run
+  # fails with NoSuchBucket against a fresh ./data/minio. Runs once and exits
+  # — `docker compose up` re-runs it harmlessly (mc mb --ignore-existing).
+  minio-init:
+    image: "${MINIO_MC_IMAGE:-minio/mc:latest}"
+    env_file:
+      - .env
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        mc alias set local http://minio:9000
+        "$${OBJECT_STORAGE_ACCESS_KEY:-minioadmin}" "$${OBJECT_STORAGE_SECRET_KEY:-minioadmin}" &&
+        mc mb --ignore-existing "local/$${OBJECT_STORAGE_BUCKET:-cdf-media}" &&
+        echo "bucket $${OBJECT_STORAGE_BUCKET:-cdf-media} ready"
+    restart: "no"
+
+  # Browse the schema without a host pgAdmin install. Pre-wired to the
+  # compose Postgres via servers.json; you still enter the DB password on
+  # first connect (SERVER_MODE=False stores it per-browser-session only).
+  pgadmin:
+    image: "${PGADMIN_IMAGE:-dpage/pgadmin4:8.14}"
+    # The image runs as uid 5050. With a BIND mount (unlike a named volume,
+    # which hides this) that uid must own the host directory or pgAdmin
+    # exits immediately on a permission error — see DOCKER.md's setup steps
+    # (`chown -R 5050:5050 ./data/pgadmin`).
+    user: "5050:5050"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: "${PGADMIN_EMAIL:-admin@cdf-backend.example}"
+      PGADMIN_DEFAULT_PASSWORD: "${PGADMIN_PASSWORD:-local_dev_password}"
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_DISABLE_POSTFIX: "True"
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - "${DATA_DIR:-./data}/pgadmin:/var/lib/pgadmin"
+      - ./docker/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   # The search workhorse. Serper's 2,500 credits are a ONE-TIME grant — about
   # 138 jobs, forever — so SearXNG has to carry the bulk of the volume.
@@ -166,7 +255,10 @@ services:
     profiles: ["search"]
 
 volumes:
-  postgres_data:
-  minio_data:
+  # postgres_data / minio_data were removed (Docs/Plans/09) — that data now
+  # lives in ${DATA_DIR}/postgres and ${DATA_DIR}/minio bind mounts instead,
+  # specifically so it survives `docker compose down -v`. These two remain
+  # named volumes on purpose: they're pure caches/scratch, safe to lose.
   model_cache:
   media_scratch:
+  worker_scratch:

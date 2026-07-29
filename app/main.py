@@ -11,7 +11,10 @@ import os
 
 from fastapi import FastAPI
 
+from app.infra.logging import configure_logging
 from app.routers import analyses, candidates, drafts, health, leads, media, providers
+
+configure_logging()
 
 app = FastAPI(title="Creator Distribution Finder API", version="0.1.0")
 

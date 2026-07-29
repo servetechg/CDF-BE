@@ -31,6 +31,11 @@ logs/
 reports/
 media_scratch/
 
+# Docker bind-mount data (Docs/Plans/09) — postgres/minio/pgadmin durable
+# state. Deliberately a bind mount, not a named volume, so it survives
+# `docker compose down -v`; but that also means it must never be committed.
+/data/
+
 # SearXNG local config is generated on first run
 searxng/
 

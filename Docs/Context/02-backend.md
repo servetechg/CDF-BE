@@ -270,6 +270,8 @@ Everything above gets distilled, once, into a **source signal set** — the thin
 
 **Computed once, cached in Redis for 24 hours.** This matters a lot later: when a media job finishes twenty minutes after the original analysis and we need to re-score, the source signals are still warm. The re-score is nearly free.
 
+**`build_source_signals()` reads the full yt-dlp `info` dict** — title, description, and tags — not just oEmbed's title-and-channel-only view ([Plan 08](../Plans/08-gemini-queries-and-matching.md)). Before this fix, `distinctive_phrase`/`noun_chunks`/`rare_hashtags` were declared fields that were **never actually populated**, so two of the six query slots in §5.2's battery always skipped, and the battery degenerated to just "exact title" + "bare handle guess."
+
 ---
 
 ## 5. Finding candidates
@@ -319,6 +321,16 @@ def build_query_battery(sig: SourceSignals) -> dict[str, list[str]]:
 **Why "never #fyp".** Every TikTok on earth is tagged `#fyp` and `#viral`. Searching for them returns noise. We rank hashtags by rarity (IDF) and only use the rare ones — a hashtag that appears on 400 videos is a signal; one that appears on 400 million is not.
 
 **Why handle guessing works.** A creator called "Marcus Builds Things" on YouTube is very often `@marcusbuildsthings`, `@marcus_builds`, or `@marcusbuildsofficial` on TikTok. We generate those variants and search for them directly. It's a cheap way to find the creator's *own* accounts, which is half the product.
+
+### 5.2a Optional Gemini-generated queries (`discovery/llm_queries.py`) — [Plan 08](../Plans/08-gemini-queries-and-matching.md)
+
+An *optional enhancement* layered in front of `build_query_battery()` above, never a replacement path the pipeline can depend on:
+
+- Calls Gemini (`gemini-2.5-flash-lite`, plain REST via `httpx`, no SDK) with the source video's title/description/tags and asks for a handful of natural search phrases, using `responseSchema` for structured JSON output.
+- **`site:` scoping is applied by our code, never trusted to the model** — the model only ever returns bare search terms.
+- **Every failure path returns `None`, never raises**: kill-switch off, no API key, HTTP error, 429 quota exhaustion, timeout, malformed JSON, or every suggested query sanitizing away to nothing. The caller falls back to `build_query_battery()` silently in every one of these cases — a Gemini outage must never fail a run.
+- Results are cached in Redis, keyed on `model + prompt hash + platform + video_id`, so re-analyzing the same video costs zero additional Gemini quota.
+- The matching/scoring path in §6–§7 remains **100% deterministic** — Gemini is never called there. This was an explicit owner decision: matching stays fast, free, and reproducible.
 
 ### 5.3 Search backends and the budget problem (`discovery/serp/rotation.py`)
 
@@ -393,16 +405,20 @@ A heartbeat plus a reaper (`state/reaper.py`) sweeps rows stuck in `running` —
 
 ---
 
-## 6. Deciding — the ten signals
+## 6. Deciding — the twelve signals
 
 Now we have a source video and a pile of candidates. For each candidate we run **every comparison we have enough data for**, and each one produces a *factor*: a name, a raw value, a normalized 0–1 value, a weight, and a pointer to the evidence.
 
-`matching/registry.py` decides which comparisons are possible. A candidate that only came back from oEmbed gets signals 1–5. A candidate that went through the media pipeline gets all ten.
+`matching/registry.py` decides which comparisons are possible. A candidate that only came back from oEmbed gets the cheap signals below. A candidate that went through the media pipeline gets all twelve.
+
+### Shared text cleanup (`matching/textnorm.py`) — [Plan 08](../Plans/08-gemini-queries-and-matching.md)
+
+Every text-based comparison below runs its inputs through `normalize_for_match()` first: strip emoji, URLs, `@mentions`, `#hashtags`, and platform boilerplate ("Official Video", "4K Remaster", "Subscribe for more", …). Two captions that mean the same thing but are decorated differently — `"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)"` vs. a TikTok caption that's just the song title — need to compare as if that boilerplate never existed, or the comparison measures decoration instead of content.
 
 ### The cheap signals (always available — the URL path)
 
 **1. Text similarity** (`matching/text.py`)
-We turn the source title and the candidate caption into vectors using `sentence-transformers/all-MiniLM-L6-v2` — a small, fast, local model (384 dimensions, ~22.7M parameters, ~80 MB on disk, roughly 14,000 sentences/second on a plain CPU). Then we take the cosine similarity of those vectors. Two unrelated pieces of text sit near 0; **≥0.6 is meaningful, ≥0.8 is strong.**
+We turn the source title and the candidate caption (cleaned by `textnorm.py` above) into vectors using `sentence-transformers/all-MiniLM-L6-v2` — a small, fast, local model (384 dimensions, ~22.7M parameters, ~80 MB on disk, roughly 14,000 sentences/second on a plain CPU). Then we take the cosine similarity of those vectors. Two unrelated pieces of text sit near 0; **≥0.6 is meaningful, ≥0.8 is strong.**
 
 *Why embeddings and not just string matching:* a reposter rarely copies the title verbatim. They rewrite it, translate it, or add "😱 YOU WON'T BELIEVE". An embedding captures *meaning*, so "man builds cabin in the woods" still matches "guy builds a log cabin alone". We also run a TF-IDF shingle overlap alongside it, because embeddings are bad at noticing that an exact rare phrase appears in both.
 
@@ -431,34 +447,46 @@ Two checks:
 
 *Where it fails:* platforms slap a play button on thumbnails, and they crop to different aspect ratios. Taking the min across resolutions absorbs most of that. And pHash does throw occasional false positives on unrelated images — which is why a lone thumbnail match can never produce high confidence on its own (§7.4).
 
+**6. TikTok sound/music match** (`matching/sound.py`) — [Plan 08](../Plans/08-gemini-queries-and-matching.md)
+TikTok exposes the sound/music track attached to a clip (the `♬ <track name>` line in its oEmbed embed HTML). We compare that name against the source video's title and channel via token containment. This was already being fetched to help rank candidates before download, then discarded before scoring ever saw it — it's now threaded through to `hydrated_metadata` and counted.
+
+*Why it matters:* a very common repost pattern rewrites the caption entirely but keeps the original audio (or the platform auto-attaches the original creator's audio track). The sound name survives when the caption doesn't.
+
+*Where it fails:* TikTok's own placeholder, `"original sound - <username>"`, means "this creator's own audio" and says nothing about the source — we detect and skip it (`None`, not a fake zero) rather than let it dilute the score.
+
+**7. Entity/keyword overlap** (`matching/entities.py`) — [Plan 08](../Plans/08-gemini-queries-and-matching.md)
+Proper nouns and distinctive numbers — player names, team names, event names, scorelines, years — extracted from source and candidate text (regex-based capitalized-run + numeric-token detection, no NLP model) and compared by **containment with damping**, not plain Jaccard: TikTok captions are much shorter than YouTube titles, so plain Jaccard unfairly punishes a short caption for not repeating everything in a long title. The damping also means a *single* shared entity (e.g. just "Portugal") earns only partial credit — one coincidental name match is not strong evidence on its own (enforced structurally in §7.4's classification guardrail, not just by weight).
+
+*Why it matters:* sports/news clips are exactly the case where the wording is rewritten every time but the specific facts (who, what score, what year) aren't.
+
 ### The expensive signals (media path only)
 
 These only exist after a user triggers deep media analysis (§8). They're vastly more reliable and they dominate the score when present.
 
-**6. Frame-sequence / videohash** (`matching/videohash.py`)
+**8. Frame-sequence / videohash** (`matching/videohash.py`)
 We pull one frame per second, arrange them into a collage, and compute a single 64-bit wavelet hash of the whole thing. It is **robust to** resizing, re-encoding, watermarks being added or removed, stabilization, color shifts, frame-rate changes, aspect-ratio changes, cropping, and black bars — i.e. everything a lazy reposter does.
 
 It is **not robust to** the video being reversed, or rotated more than 10°. That's a documented limitation, not a bug we can fix — which is precisely why we never rely on a single signal.
 
-**7. vPDQ and TMK+PDQF** (`matching/vpdq.py`, `matching/tmk.py`)
+**9. vPDQ and TMK+PDQF** (`matching/vpdq.py`, `matching/tmk.py`)
 Both are Meta's open-source video-matching tools (BSD-licensed, in `facebook/ThreatExchange`, released 2019). They answer **two different questions**:
 
 - **TMK+PDQF** → *"was my whole video re-uploaded?"* It produces a fixed 256 KB signature for an entire video. Matching is two-phase: a fast cosine on a ~1 KB level-1 feature filters the field, then a precise cosine on the 256 KB level-2 feature confirms. **Match threshold: 0.7.** It's optimized for videos of the same length.
 - **vPDQ** → *"is my video buried inside theirs?"* It hashes each frame individually and matches on the *fraction of frames shared*. This is what catches a reaction video, a compilation, or a 15-second clip lifted from a 10-minute upload — cases TMK will miss entirely because the durations don't line up.
 
-**8. Audio fingerprinting** (`matching/audio.py`) — **the strongest signal we have**
+**10. Audio fingerprinting** (`matching/audio.py`) — **the strongest signal we have**
 We run Chromaprint (`fpcalc`) over the extracted audio to get an acoustic fingerprint, then look it up in **our own local Postgres index**. No AcoustID. No MusicBrainz. No external service, no API key, no per-lookup cost.
 
 *Why it's the strongest:* audio is extraordinarily distinctive and survives almost every visual edit. Crop it, watermark it, re-encode it, letterbox it, add a border — the soundtrack is untouched and the fingerprint still matches. TikTok reposts in particular almost always keep the original audio. That's why it carries the **highest weight (0.30)**.
 
 *Where it fails:* a reposter who replaces or talks over the audio. Then the fingerprint diverges and the visual signals carry the decision. Again: never one signal.
 
-**9. OCR frame-text** (`matching/ocr.py`)
+**11. OCR frame-text** (`matching/ocr.py`)
 PaddleOCR (PP-OCRv4 mobile — ~17 MB, 80+ languages, millisecond CPU inference) reads text burned into the frames. This catches the very common repost pattern where someone adds their own subtitles, a watermark, or a channel logo. We store spans as `{text, bbox, t_start, t_end}` and compare them against the source's on-screen text and the candidate's caption.
 
 *Chosen over Tesseract* because social video text is stylized, multilingual, and heavily compressed, and PaddleOCR handles that much better while staying CPU-friendly.
 
-**10. Transcript similarity** (`matching/transcript.py`)
+**12. Transcript similarity** (`matching/transcript.py`)
 faster-whisper (a CTranslate2 reimplementation — "up to 4× faster than openai/whisper for the same accuracy while using less memory") transcribes the audio. We compare transcripts two ways: embedding cosine (do they *mean* the same thing) and longest-common-subsequence over normalized tokens (do they contain the same *words in the same order*).
 
 *Where it fails:* music-only videos have no speech. The factor is simply **dropped** — see §7.3.
@@ -469,23 +497,42 @@ faster-whisper (a CTranslate2 reimplementation — "up to 4× faster than openai
 
 ### 7.1 Confidence — "is this the same video?" (`scoring/confidence.py`)
 
+**Current version: `v3.0`** ([Plan 08](../Plans/08-gemini-queries-and-matching.md)). `v2.0` stays frozen in `scoring/weights.py::WEIGHT_PRESETS["v2.0"]` forever — a lead scored under it must still reproduce that exact score. Retuning always adds a new preset; it never edits an old one.
+
 ```python
-SCORE_VERSION = "v2.0"
+# scoring/weights.py — the single source of truth for every version's weights
+WEIGHT_PRESETS = {
+    "v2.0": { "audio_fp": 0.30, "tmk_pdqf": 0.25, "videohash": 0.15, "thumb_phash": 0.10,
+              "title_cos": 0.08, "handle_jw": 0.05, "duration": 0.04, "recency": 0.03,
+              "description_cos": 0.0, "hashtag_jaccard": 0.0 },   # computed, never weighted
+    "v3.0": { "audio_fp": 0.30, "tmk_pdqf": 0.25, "videohash": 0.15,
+              "sound_match": 0.12, "entity_overlap": 0.10, "thumb_phash": 0.10,
+              "title_cos": 0.08, "description_cos": 0.05, "handle_jw": 0.05,
+              "hashtag_jaccard": 0.04, "duration": 0.03, "recency": 0.02 },
+}
+
+# scoring/confidence.py
+SCORE_VERSION = "v3.0"
+_W = WEIGHT_PRESETS[SCORE_VERSION]
 
 def match_confidence(ev: Evidence) -> Score:
     factors = []
-    # heavy media signals — these dominate whenever they exist
-    if ev.audio_fp_match:         factors.append(("audio_fp",    1.0,                              0.30))
-    if ev.tmk_cosine is not None: factors.append(("tmk_pdqf",    clamp01(ev.tmk_cosine),           0.25))
-    if ev.videohash_hamming is not None:
-                                  factors.append(("videohash",   1 - ev.videohash_hamming / 64,    0.15))
-    # cheap URL-path signals — these carry the decision when media hasn't run
-    if ev.thumb_hamming is not None:
-                                  factors.append(("thumb_phash", 1 - min(ev.thumb_hamming, 32)/32, 0.10))
-    factors.append(("title_cos", ev.title_cosine,               0.08))
-    factors.append(("handle_jw", ev.handle_jw,                  0.05))
-    factors.append(("duration",  duration_score(ev.dur_delta),  0.04))
-    factors.append(("recency",   temporal_score(ev.date_delta), 0.03))
+    def add(name: str, normalized: float | None) -> None:
+        if normalized is not None and name in _W:
+            factors.append((name, normalized, _W[name]))
+
+    add("audio_fp",        1.0 if ev.audio_fp_match else None)
+    add("tmk_pdqf",        clamp01(ev.tmk_cosine) if ev.tmk_cosine is not None else None)
+    add("videohash",       1 - ev.videohash_hamming / 64 if ev.videohash_hamming is not None else None)
+    add("sound_match",     ev.sound_match)
+    add("entity_overlap",  ev.entity_overlap)
+    add("thumb_phash",     1 - min(ev.thumb_hamming, 32)/32 if ev.thumb_hamming is not None else None)
+    add("title_cos",       ev.title_cosine)
+    add("description_cos", ev.description_cosine)
+    add("handle_jw",       ev.handle_jw)
+    add("hashtag_jaccard", ev.hashtag_jaccard)
+    add("duration",        duration_score(ev.dur_delta))
+    add("recency",         temporal_score(ev.date_delta))
 
     # ★ divide by the weights that are ACTUALLY PRESENT
     total_w = sum(w for _, _, w in factors)
@@ -493,7 +540,9 @@ def match_confidence(ev: Evidence) -> Score:
     return Score(value=value, factors=factors, score_version=SCORE_VERSION)
 ```
 
-Read the weights as a statement of belief: an audio fingerprint match is worth six times a matching handle, because it is six times harder to fake by coincidence.
+Reading `confidence.py`'s weights *from* `weights.py` (via `_W`, looked up by name) rather than duplicating the numbers is deliberate — the two files disagreeing silently was a real risk the plan called out, and this makes it structurally impossible.
+
+Read the weights as a statement of belief: an audio fingerprint match is worth roughly six times a matching handle, because it is six times harder to fake by coincidence. `sound_match` and `entity_overlap` sit above `thumb_phash` in `v3.0` because they're each harder to fake than a thumbnail crop, but still far short of the media-path signals.
 
 ### 7.2 Opportunity — "is this worth acting on?" (`scoring/opportunity.py`)
 
@@ -537,7 +586,7 @@ So instead we divide by the weights that are *present*. A candidate with only te
 
 - **A verification badge does not make an account official.** Plenty of verified accounts are aggregators who repost other people's work for a living. "Official" means *this handle belongs to the creator* — matched against the YouTube channel handle and any accounts the user has confirmed. Never against a blue check.
 
-- **A lone thumbnail match can never exceed `possible_repost`.** pHash produces occasional false positives on genuinely unrelated images. High confidence requires a *corroborating* signal.
+- **A lone thumbnail match can never exceed `possible_repost`.** pHash produces occasional false positives on genuinely unrelated images. High confidence requires a *corroborating* signal. The same guardrail covers a **lone entity-overlap match** as of `v3.0` ([Plan 08](../Plans/08-gemini-queries-and-matching.md)) — a single shared proper noun (e.g. just "Portugal") is a coincidence people encounter constantly, not proof; it needs another signal alongside it to reach `repost`.
 
 **`unknown` is a first-class answer, not a failure.** It means "we found this URL and honestly could not tell." Saying that is far more valuable than guessing.
 
@@ -546,7 +595,7 @@ So instead we divide by the weights that are *present*. A candidate with only te
 Every score is persisted with its full working:
 
 ```json
-{ "value": 87, "score_version": "v2.0", "factors": [
+{ "value": 87, "score_version": "v3.0", "factors": [
   { "name": "audio_fp",    "raw_value": true, "normalized_value": 1.00, "weight": 0.30, "contribution": 41.1, "evidence_ref": "ev_01H..." },
   { "name": "thumb_phash", "raw_value": 6,    "normalized_value": 0.81, "weight": 0.10, "contribution": 11.1, "evidence_ref": "ev_01H..." },
   { "name": "title_cos",   "raw_value": 0.74, "normalized_value": 0.74, "weight": 0.08, "contribution":  8.1, "evidence_ref": "ev_01H..." }
@@ -719,146 +768,124 @@ All paths under `/api`. JSON. Auth is staged: **Stage A** none (single-user loca
 
 ## 12. Data model
 
-The full DDL for `source_videos`, `analysis_jobs`, `provider_runs`, `raw_observations`, `candidates`, `evidence_items`, `match_scores`, `opportunity_scores`, `leads`, `outreach_drafts`, `media_assets`, `audio_fingerprints`, `users`, `projects`, and `audit_events`.
+> **Revised in [Docs/Plans/07](../Plans/07-db-persistence-and-scoring.md).** The
+> original design front-loaded the *entire* fifteen-table schema (accounts,
+> outreach, deep-media fingerprints) before any of it was wired up, which made
+> the live database hard to read — mostly-empty tables, and scores split across
+> three tables you had to hand-join to answer "which video scored what". The
+> schema below is the **cleaned-up, actually-built** version: seven
+> self-explanatory tables, with confidence/opportunity folded onto the
+> candidate row. The deferred tables (`users`, `projects`, `audit_events`,
+> `leads`, `outreach_drafts`, `audio_fingerprints`) and the deep-media columns
+> (`ffprobe`, `videohash`, `vpdq`, `tmk`, `ocr_spans`, `transcript`, …) are
+> **re-added by the phase that first needs them**, not carried as dead weight.
+
+Seven tables, in pipeline order:
 
 ```sql
-CREATE TABLE source_videos (
+CREATE TABLE youtube_videos (                  -- the source video being protected
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  platform text NOT NULL DEFAULT 'youtube',
-  platform_video_id text NOT NULL,
+  platform_video_id text NOT NULL,             -- YouTube's own id (e.g. dQw4w9WgXcQ)
   canonical_url text NOT NULL,
-  title text, channel_id text, channel_title text, channel_handle text,
-  description text, published_at timestamptz, duration_seconds int,
-  tags jsonb, category_id text, stats jsonb, thumbnails jsonb,
-  thumbnail_hashes jsonb,
-  transcript jsonb, transcript_source text,    -- yt_captions | ytdlp | whisper | none
+  title text, description text,
+  channel_id text, channel_title text, channel_handle text,
+  duration_seconds int, published_at timestamptz,
+  tags jsonb, stats jsonb, thumbnails jsonb,   -- stats = view/like/comment counts
   created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (platform, platform_video_id)
+  UNIQUE (platform_video_id)
 );
 
-CREATE TABLE analysis_jobs (
+CREATE TABLE analysis_runs (                   -- one row per run; the tracking id everything links to
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  source_video_id uuid REFERENCES source_videos(id) ON DELETE CASCADE,
-  project_id uuid REFERENCES projects(id),
-  status text NOT NULL DEFAULT 'queued',       -- queued|running|succeeded|partial|failed|cancelled
+  youtube_video_id uuid REFERENCES youtube_videos(id) ON DELETE CASCADE,
+  status text NOT NULL DEFAULT 'running',      -- running|succeeded|partial|failed
   attempt int NOT NULL DEFAULT 0, error jsonb,
-  enqueued_at timestamptz, started_at timestamptz, finished_at timestamptz,
+  started_at timestamptz, finished_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX ix_jobs_status ON analysis_jobs(status);
+CREATE INDEX ix_analysis_runs_status ON analysis_runs(status);
 
-CREATE TABLE provider_runs (
+CREATE TABLE searches (                        -- ★ one row per INDIVIDUAL query (§5.5 nine states)
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  analysis_job_id uuid REFERENCES analysis_jobs(id) ON DELETE CASCADE,
-  platform text NOT NULL,
-  provider text NOT NULL,                      -- serper|brave|searxng|oembed|html|ytdlp|manual|youtube
-  state text NOT NULL DEFAULT 'pending',       -- the nine states from §5.5
-  attempt int NOT NULL DEFAULT 0,
-  cost_units numeric, error jsonb,
+  analysis_run_id uuid REFERENCES analysis_runs(id) ON DELETE CASCADE,
+  platform text NOT NULL,                      -- tiktok|instagram|facebook
+  provider text NOT NULL,                      -- searxng|serper|brave
+  query text NOT NULL,                         -- the exact text sent to the search backend
+  query_rank int,                              -- position in the most-precise-first battery
+  query_source text,                           -- title+channel|handle_guess|title_only|...
+  state text NOT NULL DEFAULT 'running',       -- pending|running|succeeded|empty|failed|...
+  result_count int,                            -- hits THIS query returned, error jsonb,
   started_at timestamptz, finished_at timestamptz
 );
-CREATE INDEX ix_provider_runs_job ON provider_runs(analysis_job_id);
+CREATE INDEX ix_searches_run ON searches(analysis_run_id);
 
-CREATE TABLE raw_observations (                -- ★ the audit trail: exactly what a provider returned
+CREATE TABLE search_results (                  -- ★ every result a search returned, verbatim (audit trail)
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  provider_run_id uuid REFERENCES provider_runs(id) ON DELETE CASCADE,
-  platform text NOT NULL, observed_url text, payload jsonb NOT NULL,
-  observed_at timestamptz NOT NULL DEFAULT now()
+  search_id uuid REFERENCES searches(id) ON DELETE CASCADE,
+  platform text NOT NULL, result_url text,
+  canonical_url text,                          -- ★ matches dedupe.canonicalize_url — a direct join
+                                               --   key against candidate_videos.video_url, so "how
+                                               --   many videos did this search lead to" is a plain
+                                               --   join, not a fuzzy string match
+  payload jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX ix_search_results_canonical_url ON search_results(canonical_url);
 
-CREATE TABLE candidates (
+CREATE TABLE candidate_videos (                -- a possible repost + its verdict AND its scores (folded)
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  analysis_job_id uuid REFERENCES analysis_jobs(id) ON DELETE CASCADE,
-  source_video_id uuid REFERENCES source_videos(id),
-  platform text NOT NULL, candidate_url text, handle text,
-  hydration_source text,                       -- oembed|html_fetch|ytdlp|manual|none
-  evidence_hints text,                         -- 'thin' when hydration failed entirely
+  analysis_run_id uuid REFERENCES analysis_runs(id) ON DELETE CASCADE,
+  youtube_video_id uuid REFERENCES youtube_videos(id),
+  platform text NOT NULL, video_url text, handle text,
+  hydration_source text,                       -- ytdlp|oembed|html_fetch|none
+  hydration_thin boolean NOT NULL DEFAULT false,
   hydrated_metadata jsonb,
   classification text NOT NULL DEFAULT 'unknown',
   classification_reason jsonb,
-  review_status text NOT NULL DEFAULT 'pending',
-  source text NOT NULL DEFAULT 'auto',         -- auto|manual
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX ix_candidates_job ON candidates(analysis_job_id);
-
-CREATE TABLE evidence_items (                  -- ★ one row per comparison actually performed
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  candidate_id uuid REFERENCES candidates(id) ON DELETE CASCADE,
-  kind text NOT NULL,                          -- title_cos|handle_jw|hashtag_jaccard|duration|recency|
-                                               -- thumb_phash|videohash|vpdq|tmk_pdqf|audio_fp|ocr_text|transcript
-  value jsonb NOT NULL,                        -- the RAW observation: hamming distance, cosine, span...
-  strength numeric,
-  provider_run_id uuid REFERENCES provider_runs(id),
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX ix_evidence_candidate ON evidence_items(candidate_id);
-
-CREATE TABLE match_scores (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  candidate_id uuid REFERENCES candidates(id) ON DELETE CASCADE,
-  value int NOT NULL,
-  factors jsonb NOT NULL,                      -- [{name, raw_value, normalized_value, weight, contribution, evidence_ref}]
-  score_version text NOT NULL,                 -- never mutated; retuning writes a NEW row
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE opportunity_scores (              -- same shape, DIFFERENT factors. Never merged with the above.
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  candidate_id uuid REFERENCES candidates(id) ON DELETE CASCADE,
-  value int NOT NULL, factors jsonb NOT NULL, score_version text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE leads (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
-  candidate_id uuid REFERENCES candidates(id),
-  status text NOT NULL DEFAULT 'new',          -- new|contacted|responded|won|lost|archived
-  notes text,
-  snapshot jsonb,                              -- ★ scores frozen at save time — re-scoring must not
-                                               --   silently rewrite what the user saved
+  confidence int, confidence_factors jsonb,    -- "is it the same video?" 0-100 + breakdown
+  opportunity int, opportunity_factors jsonb,  -- "worth acting on?" 0-100 + breakdown (never merged)
+  score_version text,
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (project_id, candidate_id)
+  UNIQUE (analysis_run_id, video_url)          -- idempotent re-processing of the same (run, url)
 );
+CREATE INDEX ix_candidate_videos_run ON candidate_videos(analysis_run_id);
 
-CREATE TABLE outreach_drafts (
+CREATE TABLE downloaded_videos (               -- the actual video file we pulled to object storage
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  lead_id uuid REFERENCES leads(id) ON DELETE CASCADE,
-  tone text, classification text, body text NOT NULL,
-  evidence_refs jsonb, engine text NOT NULL DEFAULT 'template',
+  candidate_video_id uuid REFERENCES candidate_videos(id) ON DELETE CASCADE,
+  youtube_video_id uuid REFERENCES youtube_videos(id) ON DELETE CASCADE,  -- set for source downloads
+  storage_key text, content_sha256 text,       -- content_sha256 = the content key (dedup)
+  source_url text, size_bytes bigint,
+  status text NOT NULL DEFAULT 'succeeded',
+  retain_until timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX ix_downloaded_videos_sha256 ON downloaded_videos(content_sha256);
 
-CREATE TABLE media_assets (
+CREATE TABLE match_signals (                   -- ★ one row per comparison behind a candidate's confidence
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  candidate_id uuid REFERENCES candidates(id),
-  source_video_id uuid REFERENCES source_videos(id),
-  status text NOT NULL DEFAULT 'awaiting_upload',  -- awaiting_upload|queued|running|succeeded|failed|deleted
-  size_bytes bigint,
-  consent jsonb NOT NULL,                      -- ★ NOT NULL. Processing refuses to start without it.
-  ffprobe jsonb,
-  videohash text, phash_seq jsonb,
-  vpdq bytea, tmk bytea,
-  ocr_spans jsonb, transcript jsonb,
-  retain_until timestamptz,                    -- default now() + 7 days
+  candidate_video_id uuid REFERENCES candidate_videos(id) ON DELETE CASCADE,
+  signal text NOT NULL,                        -- title_cos|description_cos|handle_jw|hashtag_jaccard|
+                                               -- duration|recency|thumb_phash|videohash|vpdq|tmk_pdqf|audio_fp|...
+  value jsonb NOT NULL,                        -- raw value(s): {"raw": 0.9}, {"raw_hamming": 6}, ...
+  strength numeric,                            -- normalized 0-1
   created_at timestamptz NOT NULL DEFAULT now()
 );
-
--- audio_fingerprints: see §8.
+CREATE INDEX ix_match_signals_candidate ON match_signals(candidate_video_id);
 ```
 
-**Enums**
-- `job_status`: `queued | running | succeeded | partial | failed | cancelled`
-- `provider_state`: `pending | running | succeeded | partial | empty | failed | rate_limited | skipped | cancelled`
+**What changed from the original fifteen-table design (all in [Docs/Plans/07](../Plans/07-db-persistence-and-scoring.md)):**
+- Self-explanatory renames: `source_videos`→`youtube_videos`, `analysis_jobs`→`analysis_runs`, `provider_runs`→`searches`, `raw_observations`→`search_results`, `candidates`→`candidate_videos`, `media_assets`→`downloaded_videos`, `evidence_items`→`match_signals`.
+- `match_scores` + `opportunity_scores` **folded onto `candidate_videos`** (`confidence`/`opportunity` + `*_factors` columns) — one row now tells the whole story; no 3-way join. Trade-off: no score-history/versioning across re-scores (re-scoring overwrites). Re-add versioned score tables if/when that history is needed.
+- Deferred (dropped until their phase): `users`, `projects`, `audit_events` (accounts), `leads`, `outreach_drafts` (outreach §13), `audio_fingerprints` + the deep-media columns on the downloaded-videos table (§8 media pipeline).
+- **Follow-up: `searches` made per-query, not per-platform.** Originally one row summarized an entire platform's search within a run, throwing away which exact query text was used and how much any single query yielded. `searches` is now one row per individual query (`query`/`query_rank`/`query_source`), and `search_results.canonical_url` is a direct join key into `candidate_videos.video_url` — so "how many videos did this specific search actually lead to" is a plain SQL join, not something reconstructed from logs.
+
+**Enums** (still defined in `app/enums.py`; the deferred ones stay for the API-layer DTOs)
+- `job_status`: `queued | running | succeeded | partial | failed | cancelled` (→ `analysis_runs.status`)
+- `provider_state`: `pending | running | succeeded | partial | empty | failed | rate_limited | skipped | cancelled` (→ `searches.state`)
 - `classification`: `official | possible_official | repost | possible_repost | unrelated | unknown`
-- `review_status`: `pending | accepted | rejected`
-- `lead_status`: `new | contacted | responded | won | lost | archived`
-- `transcript_source`: `yt_captions | ytdlp | whisper | none`
 - `hydration_source`: `oembed | html_fetch | ytdlp | manual | none`
-- `media_status`: `awaiting_upload | queued | running | succeeded | failed | deleted`
-- `draft_tone`: `friendly | formal | brief`
+- Deferred-phase enums (`review_status`, `lead_status`, `media_status`, `draft_tone`, `transcript_source`) remain defined for when their tables return.
 
 ---
 
