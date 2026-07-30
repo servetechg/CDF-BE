@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,25 @@ from app.infra.logging import get_logger
 from app.scraping.download import upload_file_to_storage
 
 log = get_logger(__name__)
+
+# The self-heal (a full `uv pip install -U yt-dlp`) must happen AT MOST ONCE
+# per process. Found live on a 305-candidate run: every failing candidate
+# triggered its own update+retry, so one run fired 583 pip installs — slow,
+# pointless (after the first, yt-dlp is already current), and hammering PyPI
+# from N concurrent workers. The lock serializes the check; the flag makes
+# every call after the first a no-op.
+_selfheal_lock = asyncio.Lock()
+_selfheal_done = False
+
+# Failures a NEWER yt-dlp could plausibly fix — i.e. the extractor broke
+# because TikTok changed its page shape. Everything else (IP blocked, video
+# deleted/private, geo-restricted) is a property of the request, not the
+# software, and updating cannot help.
+_SELFHEAL_WORTHY = re.compile(
+    r"unable to extract|unsupported url|extractor|no video formats|"
+    r"failed to parse|please report this issue",
+    re.IGNORECASE,
+)
 
 
 class YtdlpError(Exception):
@@ -75,14 +95,36 @@ async def _run(argv: list[str], timeout: float) -> tuple[int, bytes, bytes]:
 
 
 async def _run_with_selfheal(argv: list[str]) -> tuple[int, bytes, bytes]:
-    """Run yt-dlp; on failure, if auto-update is on, pip-update to the latest
-    nightly and retry ONCE (the fresh subprocess imports the new version)."""
+    """Run yt-dlp; on an EXTRACTOR failure, pip-update to the latest nightly
+    ONCE PER PROCESS and retry (the fresh subprocess imports the new version).
+
+    Two guards, both learned from a real 305-candidate run that fired 583 pip
+    installs (see `_selfheal_done` / `_SELFHEAL_WORTHY` above):
+      1. only extractor-shaped failures are worth an update at all, and
+      2. only the first one in the process actually updates.
+    """
+    global _selfheal_done
+
     code, out, err = await _run(argv, settings.ytdlp_timeout_seconds)
-    if code != 0 and settings.ytdlp_auto_update:
+    if code == 0 or not settings.ytdlp_auto_update:
+        return code, out, err
+
+    message = err.decode(errors="replace")
+    if not _SELFHEAL_WORTHY.search(message):
+        # e.g. "Your IP address is blocked" / deleted / private — a newer
+        # yt-dlp cannot help, so don't pay for an update or a retry.
+        log.info("ytdlp.selfheal.skipped", reason="not an extractor failure", exit_code=code)
+        return code, out, err
+
+    async with _selfheal_lock:
+        if _selfheal_done:
+            log.info("ytdlp.selfheal.skipped", reason="already updated this process")
+            return code, out, err
+        _selfheal_done = True
         log.warning("ytdlp.selfheal.triggered", exit_code=code)
         await ensure_latest()
-        code, out, err = await _run(argv, settings.ytdlp_timeout_seconds)
-    return code, out, err
+
+    return await _run(argv, settings.ytdlp_timeout_seconds)
 
 
 async def extract_info(url: str) -> dict:

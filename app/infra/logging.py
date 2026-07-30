@@ -124,6 +124,21 @@ def configure_logging() -> None:
     ):
         logging.getLogger(name).setLevel(third_party_level)
 
+    # crawlee logs "Request ... failed and reached maximum retries" at ERROR
+    # with a full multi-page traceback. For us that is an EXPECTED, handled
+    # outcome — a blocked page — and `scraping/scraper.py` already records it
+    # as a concise structured `scrape.fetch.fail`, with `hydrate.scraper.*`
+    # on top. Left at ERROR the duplicate tracebacks dominate the log file
+    # (measured: ~113 of them, tens of thousands of lines, in one run) and
+    # bury the pipeline events you actually read. Suppressed unless DEBUG.
+    if settings.log_level.upper() != "DEBUG":
+        for name in (
+            "crawlee.crawlers._playwright._playwright_crawler",
+            "crawlee.crawlers._basic._basic_crawler",
+            "crawlee._autoscaling.autoscaled_pool",
+        ):
+            logging.getLogger(name).setLevel(logging.CRITICAL)
+
     _configured = True
 
 

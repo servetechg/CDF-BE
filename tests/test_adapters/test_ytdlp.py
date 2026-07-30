@@ -158,3 +158,61 @@ async def test_download_to_storage_real_tiktok_video() -> None:
         assert head["ContentLength"] == result.size_bytes
     finally:
         client.delete_object(Bucket=settings.object_storage_bucket, Key=result.storage_key)
+
+
+# --------------------------------------------------------------------------
+# Self-heal guards (Docs/Plans/09 follow-up). Found live: a 305-candidate run
+# fired 583 `uv pip install -U yt-dlp` subprocesses, because EVERY failing
+# candidate triggered its own update+retry.
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _reset_selfheal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ytdlp, "_selfheal_done", False)
+
+
+async def test_selfheal_updates_only_once_per_process(
+    monkeypatch: pytest.MonkeyPatch, _reset_selfheal: None
+) -> None:
+    updates = 0
+
+    async def fake_ensure_latest() -> bool:
+        nonlocal updates
+        updates += 1
+        return True
+
+    async def always_extractor_failure(argv: list[str], timeout: float | None = None):
+        return 1, b"", b"ERROR: Unable to extract universal data for rehydration"
+
+    monkeypatch.setattr(ytdlp, "ensure_latest", fake_ensure_latest)
+    monkeypatch.setattr(ytdlp, "_run", always_extractor_failure)
+
+    for _ in range(5):
+        await ytdlp._run_with_selfheal(["x"])
+
+    assert updates == 1, "the pip update must fire at most once per process"
+
+
+async def test_selfheal_skips_failures_an_update_cannot_fix(
+    monkeypatch: pytest.MonkeyPatch, _reset_selfheal: None
+) -> None:
+    """An IP block / deleted video is a property of the request, not of the
+    installed yt-dlp version — updating and retrying just wastes time."""
+    updates = 0
+
+    async def fake_ensure_latest() -> bool:
+        nonlocal updates
+        updates += 1
+        return True
+
+    async def ip_blocked(argv: list[str], timeout: float | None = None):
+        return 1, b"", b"ERROR: Your IP address is blocked from accessing this post"
+
+    monkeypatch.setattr(ytdlp, "ensure_latest", fake_ensure_latest)
+    monkeypatch.setattr(ytdlp, "_run", ip_blocked)
+
+    for _ in range(3):
+        await ytdlp._run_with_selfheal(["x"])
+
+    assert updates == 0

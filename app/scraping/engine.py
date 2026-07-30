@@ -81,6 +81,14 @@ def build_browser_crawler(*, request_manager: RequestManager | None = None) -> P
     return PlaywrightCrawler(
         headless=settings.scraping_browser_headless,
         browser_type="chromium",
+        # Ubuntu 23.10+ (and Docker without --cap-add SYS_ADMIN) restricts
+        # unprivileged user namespaces via AppArmor, so Chromium's sandbox
+        # cannot initialise and EVERY launch dies with "No usable sandbox!".
+        # Found live: 111 launch attempts in one run, 100% failure, each
+        # emitting a multi-page traceback. We are already driving a headless
+        # browser at pages we chose, in a trusted process — the sandbox is
+        # protecting us from content we're deliberately fetching anyway.
+        browser_launch_options={"chromium_sandbox": settings.scraping_browser_sandbox},
         # fingerprinting, retry_on_blocked, and SessionPool are on by default.
         **_common_kwargs(request_manager),
     )

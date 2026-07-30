@@ -83,6 +83,12 @@ class Settings(BaseSettings):
     enable_browser_scraping: bool = False
     scraping_default_engine: str = "http"  # http | browser
     scraping_browser_headless: bool = True
+    # Chromium's own sandbox. Default False because Ubuntu 23.10+ and most
+    # container runtimes block the unprivileged user namespaces it needs, so
+    # leaving it on makes every browser launch fail outright ("No usable
+    # sandbox!") rather than degrade. Set true only where the host is known
+    # to support it (see Docs/Plans/09 verification notes).
+    scraping_browser_sandbox: bool = False
     scraping_proxy_urls: list[str] = []  # empty = no proxy
     scraping_desired_concurrency: int = 4
     scraping_max_concurrency: int = 10
